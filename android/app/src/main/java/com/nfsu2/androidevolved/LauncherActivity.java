@@ -39,15 +39,6 @@ public final class LauncherActivity extends Activity {
     private static final int REQUEST_DRIVER_ZIP = 45, REQUEST_DRIVER_PROBE = 46;
     // NFSU2 green.
     private static final int ACCENT = 0xFF8EE03A;
-    /** {label, guest language name, LANGUAGES/<file>.bin}. */
-    private static final String[][] LANGUAGES = {
-        {"Español", "Spanish", "Spanish"}, {"English", "English UK", "English"},
-        {"Français", "French", "French"}, {"Deutsch", "German", "German"},
-        {"Italiano", "Italian", "Italian"}, {"Nederlands", "Dutch", "Dutch"},
-        {"Svenska", "Swedish", "Swedish"}, {"Dansk", "Danish", "Danish"},
-        {"日本語", "Japanese", "Japanese"}, {"한국어", "Korean", "Korean"},
-        {"繁體中文", "Chinese (Traditional)", "Chinese"}, {"ไทย", "Thai", "Thailand"}
-    };
 
     private LinearLayout checksList, optionsList;
     private TextView status;
@@ -61,10 +52,32 @@ public final class LauncherActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+        // Private build (as the local MW build): no launcher menu, English game, no update check,
+        // release notes or GitHub reports; the game starts on its own once the files are readable
+        // (after the one-time copy of the bundled game files).
+        // The game language follows the phone's (set again in launch(), once the files are readable).
+        // Once: 120 FPS asked the system for 8.3 ms frames and the phone ran hot; 60 is the default.
+        if (!GameOptions.prefs(this).getBoolean("fps60_once", false))
+            GameOptions.prefs(this).edit().putString(GameOptions.FPS, "60").putBoolean("fps60_once", true).apply();
         setContentView(buildScreen());
-        checkUpdates(false);
-        String updated = ReleaseUpdates.pendingWhatsNew(this);
-        if (updated != null) showWhatsNew(updated);
+    }
+
+    private boolean accessAsked, launched;
+
+    /** Straight into the game: asks for file access once, then launches as soon as the files are there. */
+    private boolean autoLaunch() {
+        if (launched) return true;
+        if (!allowed()) {
+            if (!accessAsked) { accessAsked = true; requestAccess(); }
+            return false;
+        }
+        File root = gameRoot();
+        if (installingData || (BundledData.present(this) && !BundledData.installed(this, root))) return false;
+        if (!new File(root, "SPEED2.EXE").isFile() || !new File(root, "LANGUAGES/English.bin").isFile()) return false;
+        launched = true;
+        launch();
+        finish();
+        return true;
     }
 
     /** First launch after an update: the installed version's release notes from GitHub. */
@@ -92,15 +105,9 @@ public final class LauncherActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (autoLaunch()) return;
         refresh();
-        String crash = Diagnostics.unreportedCrash(this);
-        if (crash != null) {
-            Diagnostics.acknowledgeCrashes(this);
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle("El juego se cerró").setMessage(crash + ".\n\n¿Quieres enviar el registro completo a GitHub para que se pueda corregir?")
-                    .setPositiveButton("Reportar en GitHub", (dialog, which) -> prepareReport(crash))
-                    .setNegativeButton("Ahora no", null).show();
-        }
+        Diagnostics.acknowledgeCrashes(this);
     }
 
     @Override protected void onPause() {
@@ -165,11 +172,6 @@ public final class LauncherActivity extends Activity {
         accessParams.topMargin = dp(10);
         left.addView(access, accessParams);
 
-        Button channel = actionButton("Canal del desarrollador oficial", false);
-        channel.setOnClickListener(view -> openChannel());
-        LinearLayout.LayoutParams channelParams = new LinearLayout.LayoutParams(-1, dp(46));
-        channelParams.topMargin = dp(10);
-        left.addView(channel, channelParams);
 
         // Right: options.
         LinearLayout right = card();
@@ -188,9 +190,44 @@ public final class LauncherActivity extends Activity {
         return screen;
     }
 
+    private boolean installingData;
+    private String dataError;
+
+    /** Full private build: copy the bundled game files to the game root once. */
+    private boolean installBundledData(File root) {
+        if (installingData) return true;
+        if (!BundledData.present(this) || BundledData.installed(this, root)) return false;
+        if (dataError != null) { status.setText("Copying the game files failed: " + dataError); return true; }
+        installingData = true;
+        status.setText("Copying the game files…");
+        new Thread(() -> {
+            long[] shown = {-1};
+            try {
+                BundledData.install(this, root, (done, total) -> {
+                    long percent = total > 0 ? done * 100 / total : 0;
+                    if (percent == shown[0]) return;
+                    shown[0] = percent;
+                    main.post(() -> status.setText("Copying the game files: " + percent + "%"));
+                });
+            } catch (Exception e) {
+                dataError = String.valueOf(e.getMessage());
+            }
+            main.post(() -> { installingData = false; if (!autoLaunch()) refresh(); });
+        }, "bundled-data").start();
+        return true;
+    }
+
     private void refresh() {
         boolean allowed = allowed();
         File root = gameRoot();
+        if (allowed && installBundledData(root)) {
+            checksList.removeAllViews();
+            play.setEnabled(false);
+            play.setAlpha(.45f);
+            access.setVisibility(View.GONE);
+            refreshOptions();
+            return;
+        }
         checksList.removeAllViews();
         boolean exe = allowed && new File(root, "SPEED2.EXE").isFile();
         addCheck("SPEED2.EXE", exe, true);
@@ -224,24 +261,15 @@ public final class LauncherActivity extends Activity {
         for (GameOptions.Option option : GameOptions.ALL)
             optionsList.addView(optionRow(option.title, option.label(GameOptions.get(this, option.key)), () -> chooseOption(option)));
         optionsList.addView(optionRow("Servidor online", GameOptions.onlineServer(this), this::chooseOnlineServer));
-        optionsList.addView(optionRow("Buscar actualizaciones",
-                checkingUpdates ? "Comprobando GitHub…" : "Versión " + ReleaseUpdates.installed(this), () -> checkUpdates(true)));
-        optionsList.addView(optionRow("Reportar un problema", "Log completo a GitHub", () -> prepareReport(null)));
     }
 
     // ---- Options ---------------------------------------------------------------------------------------
 
-    private List<String[]> languages() {
-        List<String[]> found = new ArrayList<>();
-        File root = gameRoot();
-        for (String[] language : LANGUAGES)
-            if (new File(root, "LANGUAGES/" + language[2] + ".bin").isFile()) found.add(language);
-        return found;
-    }
+    private List<String[]> languages() { return GameOptions.languages(gameRoot()); }
 
     private String languageLabel() {
         String current = GameOptions.language(this);
-        for (String[] language : LANGUAGES) if (language[1].equals(current)) return language[0];
+        for (String[] language : languages()) if (language[1].equals(current)) return language[0];
         return current;
     }
 
@@ -513,6 +541,9 @@ public final class LauncherActivity extends Activity {
         int[] size = GameOptions.renderSize(this, Math.max(metrics.widthPixels, metrics.heightPixels),
                 Math.min(metrics.widthPixels, metrics.heightPixels));
         String[] loader = GpuDrivers.loaderArguments(this);
+        // The phone's language when the game has it, English otherwise; read again on every start,
+        // so changing the system language changes the game's.
+        GameOptions.prefs(this).edit().putString(GameOptions.LANGUAGE, GameOptions.systemLanguage(gameRoot())).apply();
         startActivity(new Intent(this, GameActivity.class)
                 .putExtra("language", GameOptions.language(this))
                 .putExtra("renderWidth", size[0]).putExtra("renderHeight", size[1])

@@ -66,10 +66,39 @@ bool startSoundStream(){
     if(status!=AAUDIO_OK){AAudioStream_close(soundStream);soundStream=nullptr;return false;}
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","AAudio stereo float stream started: %u Hz",soundMixer.rate);return true;
 }
+// Diagnostic capture (flag file /sdcard/nfsu2/audio_dump): from the first race,
+// 40 s of the stream the guest publishes (its own mix, in publish order) and of
+// the mixer output, written next to the flag; the flag is removed afterwards.
+constexpr const char* soundCaptureFlag="/sdcard/nfsu2/audio_dump";
+std::vector<uint8_t> soundSourceCapture;
+bool soundCaptureActive=false,soundCaptureDone=false;
+uint32_t soundCaptureObject=0,soundCaptureNext=UINT32_MAX,soundCaptureGaps=0,soundCaptureRate=0;
+void writeSoundCapture(){
+    std::vector<float> output;
+    {std::lock_guard<std::mutex> lock(soundMixer.mutex);output.swap(soundMixer.capture);soundMixer.captured=0;}
+    if(FILE* file=std::fopen("/sdcard/nfsu2/audio_out_48k_f32.raw","wb")){std::fwrite(output.data(),4,output.size(),file);std::fclose(file);}
+    if(FILE* file=std::fopen("/sdcard/nfsu2/audio_src_s16.raw","wb")){std::fwrite(soundSourceCapture.data(),1,soundSourceCapture.size(),file);std::fclose(file);}
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Audio capture written: output %zu frames, source %zu bytes at %u Hz, object %08x, %u non-contiguous publishes",
+        output.size()/2,soundSourceCapture.size(),soundCaptureRate,soundCaptureObject,soundCaptureGaps);
+    soundSourceCapture.clear();soundSourceCapture.shrink_to_fit();
+    soundCaptureActive=false;soundCaptureDone=true;std::remove(soundCaptureFlag);
+}
+void serviceSoundCapture(){
+    if(soundCaptureDone)return;
+    if(!soundCaptureActive){
+        if(!guestDrivingControls()||access(soundCaptureFlag,F_OK)!=0)return;
+        soundSourceCapture.reserve(44100*4*45);
+        {std::lock_guard<std::mutex> lock(soundMixer.mutex);soundMixer.capture.assign(size_t(soundMixer.rate)*2*40,0.f);soundMixer.captured=0;}
+        soundCaptureActive=true;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Audio capture started (40 s)");return;
+    }
+    bool full;{std::lock_guard<std::mutex> lock(soundMixer.mutex);full=soundMixer.captured>=soundMixer.capture.size();}
+    if(full)writeSoundCapture();
+}
 // Called on the guest thread after Present, never from the real-time callback.
 // Grow only after an actual underrun, one burst at a time, bounded by capacity.
 void serviceGuestSound(){
     if(!soundStream)return;
+    serviceSoundCapture();
     int32_t xruns=AAudioStream_getXRunCount(soundStream),burst=AAudioStream_getFramesPerBurst(soundStream);
     int32_t size=AAudioStream_getBufferSizeInFrames(soundStream),capacity=AAudioStream_getBufferCapacityInFrames(soundStream);
     if(xruns>soundLastXruns&&burst>0&&size<soundFrames(soundMaximumMs))
@@ -84,6 +113,10 @@ void serviceGuestSound(){
             if(voice&&voice->playing&&voice->loop){
                 publishGapMs=std::max(publishGapMs,double(object.maxPublishGap.count())/1000);
                 ringMs=std::max(ringMs,1000.0*voice->samples.size()/voice->block()/voice->frequency);
+                if(voice->streaming())NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Audio stream %08x: %u Hz %u ch, minLead=%.1f ms overruns=%u late=%u publishes=%u",
+                    item.first,voice->frequency,voice->channels,voice->minLeadFrames<1e17?1000.0*voice->minLeadFrames/voice->frequency:-1.0,
+                    voice->overruns,voice->lateWrites,voice->publishes);
+                voice->minLeadFrames=1e18;voice->overruns=0;voice->lateWrites=0;
             }
             object.maxPublishGap={};}}
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSMW","Audio producer: maxPublishGap=%.2f ms ring=%.2f ms",publishGapMs,ringMs);
@@ -191,7 +224,23 @@ void soundDispatch(){
         {std::lock_guard<std::mutex> lock(soundMixer.mutex);
             std::memcpy(voice->samples.data()+object.lockOffset,ptr(object.guestSamples+object.lockOffset,first),first);
             if(second)std::memcpy(voice->samples.data(),ptr(object.guestSamples,second),second);
-            voice->published();}
+            voice->published();
+#ifdef __ANDROID__
+            if(soundCaptureActive&&voice->streaming()&&(!soundCaptureObject||soundCaptureObject==self)&&
+               soundSourceCapture.size()+object.lockBytes<=soundSourceCapture.capacity()){
+                if(!soundCaptureObject){soundCaptureObject=self;soundCaptureRate=voice->frequency;}
+                if(soundCaptureNext!=UINT32_MAX&&object.lockOffset!=soundCaptureNext)++soundCaptureGaps;
+                soundCaptureNext=(object.lockOffset+object.lockBytes)%bytes;
+                const uint8_t* source=voice->samples.data();
+                soundSourceCapture.insert(soundSourceCapture.end(),source+object.lockOffset,source+object.lockOffset+first);
+                if(second)soundSourceCapture.insert(soundSourceCapture.end(),source,source+second);
+            }
+#endif
+            if(voice->loop&&bytes){double count=double(bytes/voice->block()),start=object.lockOffset/voice->block();
+                double end=std::fmod(start+object.lockBytes/voice->block(),count);
+                double lead=std::fmod(end-voice->position+count,count),fromStart=std::fmod(voice->position-start+count,count);
+                if(fromStart<object.lockBytes/voice->block())++voice->lateWrites;
+                voice->leadFrames=lead;voice->minLeadFrames=std::min(voice->minLeadFrames,lead);}}
         auto published=std::chrono::steady_clock::now();
         if(object.lastPublish!=std::chrono::steady_clock::time_point{})object.maxPublishGap=std::max(object.maxPublishGap,
             std::chrono::duration_cast<std::chrono::microseconds>(published-object.lastPublish));

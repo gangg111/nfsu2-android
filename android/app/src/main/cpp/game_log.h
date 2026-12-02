@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <sys/time.h>
 
 namespace {
@@ -22,6 +23,12 @@ namespace {
         const char* game=std::strstr(command,":game");
         if (!game) return nullptr;  // only the game process (not the launcher or the GPU probe)
         std::string directory="/data/data/"+std::string(command,size_t(game-command))+"/files";
+#ifdef NFS_DIAGNOSTICS
+        // Diagnostic build: in Download/NFSU2, where the player can open and send it
+        // without adb (the app holds all-files access); the private folder otherwise.
+        mkdir("/sdcard/Download/NFSU2",0777);
+        if (access("/sdcard/Download/NFSU2",W_OK)==0) directory="/sdcard/Download/NFSU2";
+#endif
         mkdir(directory.c_str(),0700);
         path=directory+"/game.log";
         // Three sessions: players often start the game again once or twice after a

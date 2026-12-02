@@ -43,6 +43,8 @@ void windowLong(bool set){
 }
 void getWindowLong(){windowLong(false);}void setWindowLong(){windowLong(true);}
 void adjustWindowRect(){if(!arg(0)){lastError=87;ret(0,3);return;}if(arg(2))throw GuestStop("Android guest window menu sizing pending");ret(1,3);}
+// The game destroys its only window when the player picks "Wyjście" (0x5CF960): that is the quit.
+void destroyWindow(){guestQuit=true;throw GuestStop("Guest closed its window (player quit)");}
 void showWindow(){
     auto window=windows.find(arg(0));if(window==windows.end()){lastError=1400;ret(0,2);return;}
     bool previous=window->second.visible;window->second.visible=arg(1)!=0;
@@ -105,7 +107,7 @@ std::pair<int32_t,int32_t> pointerInWindow(){
     auto window=windows.find(activeWindow);
     if(window==windows.end())return {0,0};
     int32_t width=std::max(window->second.width,1),height=std::max(window->second.height,1);
-    return {std::min(int32_t(guestPointerX.load()*float(width)),width-1),std::min(int32_t(guestPointerY.load()*float(height)),height-1)};
+    return {std::min(int32_t(guestPointerX.load()*float(width)),width-1),std::min(int32_t(nfs_widescreen_pointer_y(guestPointerY.load())*float(height)),height-1)};
 }
 void enqueueGuestPointer(int phase){  // 0 down, 1 move, 2 up
     std::lock_guard<std::mutex> lock(messageMutex);

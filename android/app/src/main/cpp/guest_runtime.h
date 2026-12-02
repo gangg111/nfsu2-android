@@ -5,11 +5,15 @@
 // entry until the first unsupported host service. Returns an honest status.
 std::string connectGuestRuntime(const char* executable);
 void requestGuestRuntimeStop();
+/** The game quit on its own (exit menu); the activity should finish. */
+bool guestQuitRequested();
 void setGuestPaused(bool paused);
 void setGuestDisplaySize(unsigned width,unsigned height);
 void setGuestKey(unsigned scan,bool down);
 void clearGuestInput();
 bool guestDrivingControls();
+/** A game text field (profile name and the like) is waiting for typed characters. */
+bool guestTextFieldActive();
 // A message for the player that does not stop the game (shown by GameActivity); empty when none.
 std::string takeGuestNotice();
 // Physical gamepad seen by the game as a DirectInput joystick: axes X, Y, Z
@@ -28,3 +32,10 @@ void typeGuestText(const std::vector<uint32_t>& characters);
 void setGuestLanguage(const char* language);
 void setGuestResolution(unsigned width,unsigned height);
 void setGuestFrameLimit(unsigned framesPerSecond);
+/** Frames the game has presented so far (the overlay's FPS counter takes differences). */
+unsigned guestPresentedFrames();
+/** HUD elements for the touch overlay: [visible, x0, y0, x1, y1] for the minimap, the engage icon and the
+ *  SMS envelope, in 640x480 units from the screen centre after the widescreen move. */
+void guestHudTargets(float out[21]);   // then [20]: the player's transmission, 1 manual, 0 automatic, -1 not read
+/** The most recent intervals between presented frames (microseconds, oldest first); returns how many. */
+unsigned guestFrameIntervals(uint32_t* out,unsigned capacity);

@@ -24,25 +24,25 @@ final class GameOptions {
             TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language";
 
     static final Option[] ALL = {
-            new Option(RESOLUTION, "Resolución interna", "75",
+            new Option(RESOLUTION, "Internal resolution", "75",
                     new String[] {"100", "75", "50", "720"},
-                    new String[] {"Nativa · máxima calidad", "75% · equilibrada", "50% · máximo rendimiento",
+                    new String[] {"Native · best quality", "75% · balanced", "50% · best performance",
                             "1280×720 · 16:9"}),
-            new Option(FPS, "Límite de FPS", "120",
+            new Option(FPS, "FPS limit", "60",
                     new String[] {"30", "60", "90", "120", "0"},
-                    new String[] {"30 FPS · ahorra batería", "60 FPS", "90 FPS", "120 FPS", "Sin límite"}),
-            new Option(WIDESCREEN, "Pantalla panorámica", "on",
+                    new String[] {"30 FPS · saves battery", "60 FPS", "90 FPS", "120 FPS", "Unlimited"}),
+            new Option(WIDESCREEN, "Widescreen", "on",
                     new String[] {"on", "off"},
-                    new String[] {"HUD y cámara corregidos", "Original 4:3 estirado"}),
-            new Option(MINIMAP, "Minimapa", "top",
+                    new String[] {"HUD and camera corrected", "Original 4:3 stretched"}),
+            new Option(MINIMAP, "Minimap", "top",
                     new String[] {"top", "bottom"},
-                    new String[] {"Arriba a la izquierda", "Abajo a la izquierda (original)"}),
-            new Option(LATENCY, "Sincronía CPU/GPU", "2",
+                    new String[] {"Top left", "Bottom left (original)"}),
+            new Option(LATENCY, "CPU/GPU sync", "2",
                     new String[] {"2", "1"},
-                    new String[] {"Rendimiento · CPU y GPU en paralelo", "Baja latencia · menos FPS"}),
-            new Option(TEXTURES, "Texturas comprimidas", "auto",
+                    new String[] {"Performance · CPU and GPU in parallel", "Low latency · fewer FPS"}),
+            new Option(TEXTURES, "Compressed textures", "auto",
                     new String[] {"auto", "cpu"},
-                    new String[] {"Automático · GPU si las soporta", "Convertir en CPU · compatibilidad"}),
+                    new String[] {"Automatic · GPU if supported", "Convert on CPU · compatibility"}),
     };
 
     private static final String PREFS = "nfsu2_game";
@@ -79,6 +79,50 @@ final class GameOptions {
 
     static boolean validServer(String value) {
         return value != null && value.length() <= 253 && value.matches("[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*");
+    }
+
+    /** {label, guest language name, LANGUAGES/<file>.bin, ISO 639-1 code}. */
+    static final String[][] LANGUAGES = {
+        {"English", "English UK", "English", "en"}, {"Español", "Spanish", "Spanish", "es"},
+        {"Français", "French", "French", "fr"}, {"Deutsch", "German", "German", "de"},
+        {"Italiano", "Italian", "Italian", "it"}, {"Nederlands", "Dutch", "Dutch", "nl"},
+        {"Svenska", "Swedish", "Swedish", "sv"}, {"Dansk", "Danish", "Danish", "da"},
+        {"日本語", "Japanese", "Japanese", "ja"}, {"한국어", "Korean", "Korean", "ko"},
+        {"繁體中文", "Chinese (Traditional)", "Chinese", "zh"}, {"ไทย", "Thai", "Thailand", "th"}
+    };
+
+    /** The languages whose text bank is in root/LANGUAGES, labelled. The Polish release ships its
+     *  text in the English slot (English.bin), so that one is named and coded after what it holds. */
+    static java.util.List<String[]> languages(java.io.File root) {
+        java.util.List<String[]> found = new java.util.ArrayList<>();
+        for (String[] language : LANGUAGES) {
+            java.io.File bank = new java.io.File(root, "LANGUAGES/" + language[2] + ".bin");
+            if (!bank.isFile()) continue;
+            if (language[2].equals("English") && contains(bank, "Serwerem EA".getBytes(java.nio.charset.StandardCharsets.US_ASCII)))
+                found.add(new String[] {"Polski", language[1], language[2], "pl"});
+            else found.add(language);
+        }
+        return found;
+    }
+
+    /** The game language that follows the phone's: the text bank in that language when the game has
+     *  one, English (the English.bin slot) otherwise. */
+    static String systemLanguage(java.io.File root) {
+        String code = java.util.Locale.getDefault().getLanguage();
+        for (String[] language : languages(root)) if (language[3].equals(code)) return language[1];
+        return "English UK";
+    }
+
+    private static boolean contains(java.io.File file, byte[] needle) {
+        try {
+            byte[] data = java.nio.file.Files.readAllBytes(file.toPath());
+            outer:
+            for (int i = 0; i + needle.length <= data.length; i++) {
+                for (int j = 0; j < needle.length; j++) if (data[i + j] != needle[j]) continue outer;
+                return true;
+            }
+        } catch (java.io.IOException ignored) {}
+        return false;
     }
 
     /** The game's language folder name (LANGUAGES/<file>.bin) chosen in the launcher. */

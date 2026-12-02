@@ -21,6 +21,12 @@ struct PcmVoice {
     // become streaming and keep looping.
     unsigned publishes=0;
     double staleFrames=0;
+    // Diagnostics (under the mixer lock): frames between the play cursor and the
+    // end of the last region the guest published; the cursor passing it plays
+    // samples the guest has not written yet (overrun). Late: the published
+    // region already contained the cursor.
+    double leadFrames=-1,minLeadFrames=1e18;
+    uint32_t overruns=0,lateWrites=0;
     bool streaming()const{return loop&&publishes>=4;}
     void published(){staleFrames=0;if(playing)++publishes;}
     unsigned block()const{return channels*(bits/8);}
@@ -31,6 +37,8 @@ public:
     std::mutex mutex;
     std::array<std::shared_ptr<PcmVoice>,128> voices{};
     unsigned rate=48000;
+    // Diagnostic capture of the output (preallocated; filled under the lock).
+    std::vector<float> capture;size_t captured=0;
     // Protected by mutex, including callback updates. Inspect before clamping.
     uint64_t clippedSamples=0;float peakAmplitude=0;
     bool add(const std::shared_ptr<PcmVoice>& voice){
@@ -61,6 +69,7 @@ public:
                 continue;
             }
             voice->staleFrames+=step*frames;
+            if(voice->leadFrames>=0&&voice->staleFrames>voice->leadFrames){++voice->overruns;voice->leadFrames=-1;}
             for(unsigned frame=0;frame<frames;++frame){
                 if(voice->position>=count){if(voice->loop)voice->position=std::fmod(voice->position,double(count));else{voice->playing=false;voice->position=0;break;}}
                 size_t a=size_t(voice->position),b=a+1;float fraction=float(voice->position-a);
@@ -93,5 +102,7 @@ public:
             if(magnitude>.85f)value=std::copysign(.85f+.15f*std::tanh((magnitude-.85f)/.15f),value);
             output[i]=value;
         }
+        if(captured<capture.size()){size_t n=std::min(capture.size()-captured,size_t(frames)*2);
+            std::copy(output,output+n,capture.begin()+captured);captured+=n;}
     }
 };

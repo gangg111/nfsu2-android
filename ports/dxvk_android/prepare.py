@@ -147,4 +147,68 @@ replace("src/dxvk/dxvk_graphics.cpp", '''    if (m_vkd->vkCreateGraphicsPipeline
 shutil.copy2(pathlib.Path(__file__).parent / "pipeline_cache.cpp", args.output / "src/dxvk/dxvk_pipecache.cpp")
 shutil.copy2(pathlib.Path(__file__).parent / "pipeline_cache.h", args.output / "src/dxvk/dxvk_pipecache.h")
 replace("src/dxvk/dxvk_pipemanager.cpp", '    m_cache     (new DxvkPipelineCache(device->vkd())) {', '    m_cache     (new DxvkPipelineCache(device->vkd(), device->properties().core.properties)) {')
+# Adreno allocates GPU memory in vkCreateFramebuffer, and DXVK 1.9 made a new
+# framebuffer on every render target switch (5% of the CS thread in a race):
+# keep the recent ones per context.
+replace("src/dxvk/dxvk_context.h", '''    std::array<DxvkComputePipeline*,   256> m_cpLookupCache = { };
+''', '''    std::array<DxvkComputePipeline*,   256> m_cpLookupCache = { };
+
+    // Framebuffers reused across render target switches (updateFramebuffer).
+    struct DxvkFramebufferCacheEntry {
+      Rc<DxvkFramebuffer> framebuffer;
+      uint64_t            lastUse = 0;
+    };
+    std::array<DxvkFramebufferCacheEntry, 16> m_fbCache;
+    uint64_t m_fbCacheClock = 0;
+
+    Rc<DxvkFramebuffer> lookupFramebuffer(const DxvkRenderTargets& renderTargets);
+''')
+replace("src/dxvk/dxvk_context.cpp", '''      auto fb = m_device->createFramebuffer(m_state.om.renderTargets);
+      this->updateRenderTargetLayouts(fb, m_state.om.framebuffer);''', '''      auto fb = this->lookupFramebuffer(m_state.om.renderTargets);
+      this->updateRenderTargetLayouts(fb, m_state.om.framebuffer);''')
+replace("src/dxvk/dxvk_context.cpp", '''  void DxvkContext::updateFramebuffer() {
+    if (m_flags.test(DxvkContextFlag::GpDirtyFramebuffer)) {''', '''  Rc<DxvkFramebuffer> DxvkContext::lookupFramebuffer(const DxvkRenderTargets& renderTargets) {
+    // DXVK 1.9 created a framebuffer on every render target switch, and the
+    // Adreno driver allocates GPU memory in vkCreateFramebuffer: 5% of the CS
+    // thread in an NFS MW race. Keep the recent ones. Entries unused for 4096
+    // switches (a few seconds) are dropped so freed render targets go away.
+    // Swapchain images (no memory of their own) are never cached: their views
+    // must die with the swapchain.
+    bool cacheable = true;
+    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
+      if (renderTargets.color[i].view != nullptr && !renderTargets.color[i].view->image()->memSize())
+        cacheable = false;
+    }
+    if (renderTargets.depth.view != nullptr && !renderTargets.depth.view->image()->memSize())
+      cacheable = false;
+    if (!cacheable)
+      return m_device->createFramebuffer(renderTargets);
+
+    uint64_t now = ++m_fbCacheClock;
+    DxvkFramebufferCacheEntry* victim = &m_fbCache[0];
+    Rc<DxvkFramebuffer> result;
+    for (auto& entry : m_fbCache) {
+      if (entry.framebuffer != nullptr && now - entry.lastUse > 4096) {
+        entry.framebuffer = nullptr;
+        entry.lastUse = 0;
+      }
+      if (result == nullptr && entry.framebuffer != nullptr && entry.framebuffer->hasTargets(renderTargets)) {
+        entry.lastUse = now;
+        result = entry.framebuffer;
+      }
+      if (entry.lastUse < victim->lastUse)
+        victim = &entry;
+    }
+    if (result != nullptr)
+      return result;
+
+    result = m_device->createFramebuffer(renderTargets);
+    victim->framebuffer = result;
+    victim->lastUse = now;
+    return result;
+  }
+
+
+  void DxvkContext::updateFramebuffer() {
+    if (m_flags.test(DxvkContextFlag::GpDirtyFramebuffer)) {''')
 (args.output / "ANDROID_PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n", encoding="ascii")

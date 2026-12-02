@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher shows only the middle two thirds of an adaptive icon's foreground and masks it
+     (circle, squircle...). The artwork is drawn at 72% so all of it stays inside the mask, with
+     the background colour around it. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_launcher_foreground"
+    android:inset="14%" />

@@ -175,7 +175,7 @@ void sleepEx(){
     while(ms){checkGuestProgress();auto chunk=std::min(ms,50u);yieldGuestMachine(chunk);if(ms!=UINT32_MAX)ms-=chunk;}
     ret(0,2);
 }
-void exitProcess() {throw GuestStop("Guest requested ExitProcess("+std::to_string(arg(0))+") from "+hex(g_cur_func));}
+void exitProcess() {guestQuit=true;throw GuestStop("Guest requested ExitProcess("+std::to_string(arg(0))+") from "+hex(g_cur_func));}
 void debugString() {NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest: %s",guestString(arg(0)).c_str());ret(0,1);}
 void deleteGdiObject(){lastError=6;ret(0,1);} // No GDI-created objects are registered yet.
 std::map<uint32_t,uint32_t> timerPeriods;
@@ -401,7 +401,7 @@ const std::map<std::string,recomp_func_t> windowFunctions={
     {"SetFocus",setActiveWindow},{"GetFocus",getActiveWindow},
     {"SetForegroundWindow",setForegroundWindow},
     {"BeginPaint",beginPaint},{"EndPaint",endPaint},
-    {"AdjustWindowRect",adjustWindowRect},{"ShowWindow",showWindow},{"SetWindowPos",setWindowPos},{"UpdateWindow",updateWindow},
+    {"AdjustWindowRect",adjustWindowRect},{"ShowWindow",showWindow},{"DestroyWindow",destroyWindow},{"SetWindowPos",setWindowPos},{"UpdateWindow",updateWindow},
     {"RegisterClassExA",registerClassEx},{"CreateWindowExA",createWindowEx},{"DefWindowProcA",defaultWindowProc},
     {"GetWindowLongA",getWindowLong},{"SetWindowLongA",setWindowLong},
     {"LoadIconA",loadIcon},{"LoadCursorA",loadCursor},

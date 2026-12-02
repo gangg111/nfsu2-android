@@ -61,10 +61,16 @@ uint32_t g_icall_trace_idx, g_icall_count;
 
 // Defined with guestDrivingControls; guest_modules.inc posts a notice for the player.
 void postGuestNotice(const std::string& text);
+namespace hud_targets{void update();}  // defined after guestPresentedFrames
 namespace {
 std::atomic<uint32_t> displayWidth{1280},displayHeight{720};
 std::atomic<uint32_t> renderWidth{0},renderHeight{0};
 std::atomic<unsigned> frameLimit{0};
+std::atomic<uint32_t> presentedFrames{0};  // frames the game presented, for the on-screen telemetry
+// The last 256 intervals between presented frames in microseconds, for the telemetry's frame-time graph
+// (written by the render thread, read by the UI thread: each slot is atomic, a torn read is harmless).
+std::array<std::atomic<uint32_t>,256> frameIntervals{};
+std::atomic<uint32_t> frameIntervalNext{0};
 std::string hex(uint32_t va) {
     std::ostringstream out; out << "0x" << std::hex << std::setw(8) << std::setfill('0') << va;
     return out.str();
@@ -161,6 +167,15 @@ std::string guestLanguage="Spanish";
 bool guestWidescreen=true;
 std::atomic<bool> stopRequested{false};
 std::atomic<bool> guestPaused{false};
+// Set once the executable image is mapped: the Android UI thread polls the text field
+// and must not touch guest memory before its pages are committed.
+std::atomic<bool> guestImageLoaded{false};
+// The game asked to quit ("Wyjście": DestroyWindow, then ExitProcess); the activity closes.
+std::atomic<bool> guestQuit{false};
+} // namespace
+bool guestQuitRequested(){return guestQuit.load();}
+void advanceDeferredPointer();  // touch press pacing, defined with setGuestPointer
+namespace {
 std::chrono::steady_clock::time_point bootDeadline;
 std::string guestThreadFault;
 bool timerTestActive=false;std::vector<uint32_t> timerTestCalls;
@@ -332,6 +347,93 @@ uint32_t d3dToken{};
 void direct3DCreate(){ret(createGuestD3D9(arg(0)),1);}
 void freeD3DGuest(uint32_t address){heaps->free(GuestHeaps::process,address);}
 void serviceGuestSound();
+#ifdef NFS_HOST_DIVERGENCE
+#include <dlfcn.h>
+// Host-divergence detector (CMakeLists.txt, NFS_HOST_DIVERGENCE): the lifted code
+// calls these sanitizer handlers (minimal runtime, our own definitions) for each
+// out-of-range float->int conversion, where ARM64 and x86 give different results.
+// Hits are counted per call site (return address) and logged as offsets in this
+// library, with the guest function that was current, for
+// scripts/host_divergence_sites.py. Lock-free: guest threads and the audio
+// callback may run lifted code.
+namespace host_divergence {
+constexpr size_t slots=1024;
+std::atomic<uintptr_t> site[slots];
+std::atomic<uint32_t> hits[slots],function[slots];
+std::atomic<uint32_t> dropped{0};
+uint32_t reported[slots];
+void record(uintptr_t pc){
+    size_t first=(pc>>2)%slots;
+    for(size_t probe=0;probe<slots;++probe){
+        size_t i=(first+probe)%slots;uintptr_t current=site[i].load(std::memory_order_acquire);
+        if(!current){uintptr_t expected=0;
+            if(site[i].compare_exchange_strong(expected,pc,std::memory_order_acq_rel)){function[i].store(g_cur_func,std::memory_order_relaxed);current=pc;}
+            else current=expected;}
+        if(current==pc){hits[i].fetch_add(1,std::memory_order_relaxed);return;}
+    }
+    dropped.fetch_add(1,std::memory_order_relaxed);
+}
+// Sites with new hits since the last report: "lib+offset hits=total new=..".
+void report(){
+    Dl_info self{};if(!dladdr(reinterpret_cast<void*>(&report),&self))return;
+    uintptr_t base=reinterpret_cast<uintptr_t>(self.dli_fbase);
+    for(size_t i=0;i<slots;++i){uint32_t total=hits[i].load(std::memory_order_relaxed);
+        if(total==reported[i])continue;
+        NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Host divergence float-cast-overflow site=+0x%zx func=%08x hits=%u new=%u",
+            size_t(site[i].load()-base),function[i].load(std::memory_order_relaxed),total,total-reported[i]);
+        reported[i]=total;}
+    if(uint32_t lost=dropped.exchange(0))NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Host divergence: %u hits beyond the site table",lost);
+}
+}
+extern "C" __attribute__((noinline,used,visibility("default"))) void __ubsan_handle_float_cast_overflow_minimal(){
+    host_divergence::record(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));}
+extern "C" __attribute__((noinline,used,visibility("default"))) void __ubsan_handle_float_cast_overflow_minimal_abort(){
+    host_divergence::record(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));}
+#endif
+// Bridge profile (flag file /sdcard/nfsu2/bridge_profile, read once at start):
+// every D3D9/D3DX call is timed, including what DXVK does inside it, and every
+// 120 frames the most expensive methods are logged per frame, with the frame's
+// own work time (game code + bridge, without the pacer's wait). Tokens:
+// 0x7e000000 + kind*0x1000 + method*16 (D3D9), 0x7d800000 + ... (D3DX).
+// Layout of struct d3dx_native_profile (d3dx_native/d3dx9_private.h).
+extern "C" struct D3dxNativeProfile{
+    int enabled;
+    unsigned long long deviceCalls,deviceNs,constantCalls,constantNs,preshaderRuns,preshaderNs,preshaderInstructions,setConstantsCalls,setConstantsNs;
+    unsigned long long commits,emptyCommits,statesVisited,inputsScanned,constsScanned;
+} d3dx_native_profile;
+namespace bridge_profile {
+bool enabled(){static const bool on=access("/sdcard/nfsu2/bridge_profile",F_OK)==0;if(on)d3dx_native_profile.enabled=1;return on;}
+struct Entry{uint64_t calls=0,ns=0;};
+Entry entries[8192];
+uint64_t workNs=0,maxWorkNs=0;
+unsigned index(uint32_t token){
+    if(token-0x7e000000u<0x10000u)return (token-0x7e000000u)/16;
+    if(token-0x7d800000u<0x10000u)return 4096+(token-0x7d800000u)/16;
+    return 8191;
+}
+void report(unsigned frames){
+    std::vector<unsigned> order;uint64_t total=0,calls=0;
+    for(unsigned i=0;i<8192;++i)if(entries[i].calls){order.push_back(i);total+=entries[i].ns;calls+=entries[i].calls;}
+    std::sort(order.begin(),order.end(),[](unsigned a,unsigned b){return entries[a].ns>entries[b].ns;});
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Bridge profile: %.3f ms/frame in %.0f calls/frame; frame work %.2f ms avg, %.2f ms max",
+        total/1e6/frames,double(calls)/frames,workNs/1e6/frames,maxWorkNs/1e6);
+    for(size_t rank=0;rank<order.size()&&rank<20;++rank){unsigned i=order[rank];
+        const char* api=i<4096?"d3d9":"d3dx";unsigned local=i%4096;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Bridge profile %s kind=%u method=%u: %.3f ms/frame, %.1f calls/frame, %.2f us/call",
+            api,local/256,local%256,entries[i].ns/1e6/frames,double(entries[i].calls)/frames,entries[i].ns/1e3/entries[i].calls);}
+    const auto& fx=d3dx_native_profile;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Bridge profile d3dx inside: device calls %.3f ms/frame (%.0f calls), of them shader constants %.3f ms (%.0f calls); "
+        "set_constants %.3f ms (%.0f calls, device uploads included); preshader %.3f ms (%.0f runs, %.0f instructions)",
+        fx.deviceNs/1e6/frames,double(fx.deviceCalls)/frames,fx.constantNs/1e6/frames,double(fx.constantCalls)/frames,
+        fx.setConstantsNs/1e6/frames,double(fx.setConstantsCalls)/frames,fx.preshaderNs/1e6/frames,double(fx.preshaderRuns)/frames,
+        double(fx.preshaderInstructions)/frames);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Bridge profile d3dx commits: %.0f/frame, %.0f with no device call or preshader; per frame %.0f pass states visited, %.0f inputs and %.0f constant sets scanned",
+        double(fx.commits)/frames,double(fx.emptyCommits)/frames,double(fx.statesVisited)/frames,double(fx.inputsScanned)/frames,double(fx.constsScanned)/frames);
+    d3dx_native_profile=D3dxNativeProfile{};d3dx_native_profile.enabled=1;
+    for(auto& entry:entries)entry=Entry{};
+    workNs=maxWorkNs=0;
+}
+}
 void d3dDispatch(){
     // The arguments are read in place on the guest stack (one bounds check)
     // instead of copying 128 bytes for each of the ~40k calls of a race frame.
@@ -339,22 +441,36 @@ void d3dDispatch(){
     static uint64_t bridgeCalls=0;static std::chrono::nanoseconds bridgeTime{},presentTime{};
     // Time one call in 64 (and every Present) so the statistic does not cost
     // two clock reads on each of the ~40k calls in a race frame.
-    bool timed=(++bridgeCalls&63u)==0||token==0x7e002110u;
+    const bool profiling=bridge_profile::enabled(),sampled=(++bridgeCalls&63u)==0;
+    bool timed=profiling||sampled||token==0x7e002110u;
     std::chrono::steady_clock::time_point bridgeStart;if(timed)bridgeStart=std::chrono::steady_clock::now();uint32_t result;
     try{result=dispatchGuestD3D9(token,args,&count);}catch(...){
         NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSU2","D3D9 guest caller=%08x stack=%08x token=%08x self=%08x",g_cur_func,g_esp,token,args[0]);throw;}
     // Per method (kind*256+method), to name the calls that block the frame.
     static std::array<std::chrono::nanoseconds,4096> methodTime{};
-    if(timed){auto spent=std::chrono::steady_clock::now()-bridgeStart;bridgeTime+=token==0x7e002110u?spent:spent*64;presentTime+=token==0x7e002110u?spent:std::chrono::nanoseconds{};
-        methodTime[((token-0x7e000000u)/16u)&4095u]+=token==0x7e002110u?spent:spent*64;}
-    if(token==0x7e002110u){nfs_widescreen_apply_frame_rate();lastPresentMs=steadyMs();startStallWatch();}
+    if(timed){auto spent=std::chrono::steady_clock::now()-bridgeStart;
+        if(profiling){auto& entry=bridge_profile::entries[bridge_profile::index(token)];++entry.calls;
+            entry.ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count());}
+        if(token==0x7e002110u||sampled){auto weighted=token==0x7e002110u?spent:spent*64;bridgeTime+=weighted;
+            if(token==0x7e002110u)presentTime+=spent;methodTime[((token-0x7e000000u)/16u)&4095u]+=weighted;}}
+    if(token==0x7e002110u){nfs_widescreen_apply_frame_rate();advanceDeferredPointer();lastPresentMs=steadyMs();startStallWatch();}
     if(token==0x7e002110u&&result==0){
+        presentedFrames.fetch_add(1,std::memory_order_relaxed);
+        if(presentedFrames.load(std::memory_order_relaxed)%30==0)hud_targets::update();   // twice a second, while driving
+        {static std::chrono::steady_clock::time_point lastPresent;auto at=std::chrono::steady_clock::now();
+         if(lastPresent.time_since_epoch().count()){
+             auto us=std::chrono::duration_cast<std::chrono::microseconds>(at-lastPresent).count();
+             uint32_t slot=frameIntervalNext.fetch_add(1,std::memory_order_relaxed);
+             frameIntervals[slot%frameIntervals.size()].store(uint32_t(std::min<long long>(us,0xffffffffll)),std::memory_order_relaxed);}
+         lastPresent=at;}
         static FramePacer pacer;
         auto now=std::chrono::steady_clock::now();
         // Work since the frame began, without the pacer's wait, for the system's frame hints.
         static FrameWorkHint frameHint;static std::chrono::steady_clock::time_point frameBegan=now;
         {unsigned limit=frameLimit.load(std::memory_order_relaxed);
-         frameHint.reportFrame(std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count(),1000000000ll/(limit?limit:60));}
+         auto work=std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count();
+         frameHint.reportFrame(work,1000000000ll/(limit?limit:60));
+         if(profiling){bridge_profile::workNs+=uint64_t(work);bridge_profile::maxWorkNs=std::max<uint64_t>(bridge_profile::maxWorkNs,uint64_t(work));}}
         auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
         // The renderer has returned; guest audio/streaming workers can use the
         // machine while this thread waits. Late frames incur no extra delay.
@@ -363,7 +479,12 @@ void d3dDispatch(){
         else if(machine.hasWaiters()){auto before=std::chrono::steady_clock::now();yieldGuestMachine();++renderYields;renderWait+=std::chrono::steady_clock::now()-before;}
         frameBegan=std::chrono::steady_clock::now();
         static unsigned frames=0;static auto since=std::chrono::steady_clock::now();
-        if(++frames==120){serviceGuestSound();auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
+        if(++frames==120){serviceGuestSound();
+#ifdef NFS_HOST_DIVERGENCE
+            host_divergence::report();
+#endif
+            if(profiling)bridge_profile::report(frames);
+            auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
                 frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames);
             std::array<unsigned,5> top{};
@@ -725,7 +846,28 @@ void testGeneratedCallbacks(){
     generatedTestActive=false;heaps->free(GuestHeaps::process,code);heaps->free(GuestHeaps::process,data);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Generated callbacks passed 300 calls, long context reload, signed clamps, 32-bit multiply/add/subtract, stack cleanup and guards");
 }
+std::chrono::steady_clock::time_point acctSentAt{};
+uint32_t acctLostText=0;
 } // namespace
+
+// The eahub.eu community server answers an "acct" (create account) request for a
+// name that is already taken by dropping the connection instead of with "dupl",
+// so the game showed "lost connection to the EA Server". For a minute after that
+// request the lost-connection text (hash 0x3F920248) names the likely cause.
+extern "C" void nfs_note_acct_request(void){acctSentAt=std::chrono::steady_clock::now();}
+extern "C" uint32_t nfs_acct_lost_text(void){
+    if(acctSentAt==std::chrono::steady_clock::time_point{}||std::chrono::steady_clock::now()-acctSentAt>std::chrono::seconds(60))return 0;
+    if(!acctLostText){
+        // The Polish text bank's own code page (not Windows-1250): l-stroke EE,
+        // a-ogonek E7, e-ogonek BF, z-acute EB; '^' is the game's line break.
+        static const char text[]="Serwer zerwa\xEE po\xEE\xE7" "czenie podczas zak\xEE" "adania konta.^"
+            "Nazwa konta mo\xE1" "e by\xE9 zaj\xBFta albo has\xEE" "a si\xBF nie zgadzaj\xE7.^"
+            "Podaj inn\xE7 nazw\xBF i sprawd\xEB oba has\xEE" "a.";
+        acctLostText=allocate(sizeof text);std::memcpy(ptr(acctLostText,sizeof text),text,sizeof text);
+    }
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","EA Nation: connection lost right after an acct request, showing the taken-name hint");
+    return acctLostText;
+}
 
 #ifdef NFS_SERVER_DLL
 extern "C" const recomp_dispatch_entry_t server_recomp_dispatch_table[];
@@ -772,7 +914,30 @@ extern "C" recomp_func_t recomp_lookup(uint32_t va) {
     static const DispatchHash hash;
     return hash.find(va);
 }
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+// Native ID3DXEffect (d3dx_bridge.inc) instead of the translated static D3DX of
+// SPEED2.EXE. /sdcard/nfsu2/fx_translated switches back to the translated code
+// (A/B tests): the intercepted functions keep their lifted bodies.
+bool nativeEffects(){static const bool enabled=access("/sdcard/nfsu2/fx_translated",F_OK)!=0;return enabled;}
+#include "d3dx_selftest.inc"
+// 0x640C02 D3DXCreateEffectFromResourceA(device, module, resource, defines, include, flags, pool, effect, errors), stdcall
+void createEffectFromResource(){
+    uint32_t handle=locateResource(arg(1),arg(2),10,0x409);   // RT_RCDATA, as D3DX looks it up
+    auto found=handle?resourceHandles.find(handle):resourceHandles.end();
+    if(found==resourceHandles.end()){
+        NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSU2","D3DX effect resource %08x not found",arg(2));
+        if(arg(7))write32(arg(7),0);if(arg(8))write32(arg(8),0);ret(0x80004005u,9);return;}
+    if(fxSelftestEnabled()){uint32_t a0=arg(0),a1=arg(1),a2=arg(2),a5=arg(5);uint32_t esp=g_esp;
+        fxSelftest(a0,a1,a2,a5,found->second.address,found->second.size);g_esp=esp;}
+    ret(createGuestD3DXEffect(arg(0),found->second.address,found->second.size,arg(5),arg(6),arg(7),arg(8)),9);
+}
+// 0x640AAC D3DXCreateEffectPool(pool), stdcall
+void createEffectPool(){ret(createGuestD3DXEffectPool(arg(0)),1);}
+#endif
 extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+    if((va==0x00640C02u||va==0x00640AACu)&&nativeEffects()&&!fxSelftestBypass)return va==0x00640C02u?createEffectFromResource:createEffectPool;
+#endif
     if(timerTestActive&&va==timerTestAddress)return timerTestCallback;
     if(generatedTestActive&&va==generatedTestTarget)return generatedTestCallback;
     if(va>=GuestHeaps::firstArena&&va<GuestHeaps::firstArenaEnd&&memory&&memory->readable(va,5)&&read32(va)==0x24748b56u&&*static_cast<const uint8_t*>(ptr(va+4,1))==8){
@@ -786,6 +951,7 @@ extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
     if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x5000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-4: DirectInput, keyboard, mouse, gamepad
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
     if(va>=0x7e001000u&&va<0x7e010000u&&!(va%16)){d3dToken=va;return d3dDispatch;}
+    if(va>=0x7d801000u&&va<0x7d803000u&&!(va%16)){d3dToken=va;return d3dDispatch;}   // native D3DX effects
 #endif
     if (va<importBase || (va-importBase)%16) return nullptr;
     uint32_t index=(va-importBase)/16;
@@ -869,6 +1035,7 @@ std::string connectGuestRuntime(const char* executable) {
         configureD3D9Bridge(memory->base(),allocate,freeD3DGuest);
 #endif
         loadImage(executable);
+        guestImageLoaded=true;  // the UI thread may read guest data from now on
         if(guestWidescreen){
             nfs_widescreen_init(hostGameRoot.c_str());
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Widescreen: %d HUD offsets from scripts/NFSUnderground2.WidescreenFix.dat",nfs_widescreen_hud_entries());
@@ -926,7 +1093,28 @@ void setGuestPaused(bool paused) {
         if(status!=AAUDIO_OK)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFS","Audio %s failed: %d",paused?"pause":"resume",int(status));
     }
 }
-bool guestDrivingControls() {return inputDrivingMode.load();}
+// Dialogs the game opens over free roam while the driving key map stays installed: 0x4976B0 opens an
+// SMS message (UI_EngageMessageDialog.fng, 0x83632C = 1) or the SMS mailbox (UI_SMS_Mailbox.fng,
+// 0x83632C = 2); 0x4977C0 closes either and clears 0x83632C, while 0x497730 closes the mailbox and
+// leaves it at 2. So the state is followed through hooks in those functions, not read from 0x83632C,
+// which would keep the overlay in menu mode after such a close. They are answered like menus.
+std::atomic<int> worldDialog{0};
+extern "C" void nfs_world_dialog(int state){
+    int before=worldDialog.load();
+    if(state==-2){if(before!=2)return;state=0;}   // the mailbox closes: only if it is the one open
+    worldDialog=state;
+    if(state!=before)__android_log_print(ANDROID_LOG_INFO,"NFSU2","Free-roam dialog %d (1 SMS message, 2 SMS mailbox, 0 closed)",state);
+}
+bool guestWorldDialogOpen() {return worldDialog.load()!=0;}
+bool guestDrivingControls() {return inputDrivingMode.load()&&!guestWorldDialogOpen();}
+// The window procedure (0x5CCD60) hands WM_CHAR to 0x55DBD0, which types into the frontend text field
+// object 0x83A7B0 (0x551270) only while its byte +0x210 (0x83A9C0) and dword +0x214 (0x83A9C4) are set.
+bool guestTextFieldActive() {
+    if(!guestImageLoaded.load())return false;
+    bool active=(read32(0x0083A9C0u)&0xffu)!=0&&read32(0x0083A9C4u)!=0;static bool last=false;
+    if(active!=last){last=active;__android_log_print(ANDROID_LOG_INFO,"NFSU2","Game text field %s",active?"active":"closed");}
+    return active;
+}
 std::mutex guestNoticeMutex;std::string guestNotice;
 void postGuestNotice(const std::string& text){std::lock_guard<std::mutex> lock(guestNoticeMutex);guestNotice=text;}
 std::string takeGuestNotice(){std::lock_guard<std::mutex> lock(guestNoticeMutex);std::string text;text.swap(guestNotice);return text;}
@@ -951,6 +1139,122 @@ void setGuestResolution(unsigned width,unsigned height){
 #endif
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Selected render resolution %ux%u",width,height);
 }
+unsigned guestPresentedFrames(){return presentedFrames.load(std::memory_order_relaxed);}
+// HUD objects the touch overlay follows (found with an FEng probe on the running game). The FE manager
+// *(*(0x8384C4)+8) lists loaded packages from +0xE4 and +0xF4 (next +4, name hash +0x10, objects +0x4C);
+// an object has next +4, name hash +0x10 (FEHashUpper, 0x505450), type +0x18 (5 = group, children from
+// +0x64), flags +0x1C (bit 0 hidden) and data +0x2C with its centre at +0x1C/+0x20 and its size at
+// +0x38/+0x3C, in 640x480 units from the screen centre, relative to the group it is in. The widescreen
+// fix moves HUD elements as the game draws them (the data keeps the 4:3 layout), so the centres are
+// passed through the same move before they are published.
+namespace hud_targets {
+constexpr uint32_t MINIMAP_MASK=0x40CDC515u;   // "Minimap_Mask", 128 x 128
+// The engage icon (enter the place under the marker: Engage, Enter in the driving key map) and the SMS
+// envelope (read messages: ReadSMS, Tab) of the phone widget.
+constexpr uint32_t ENGAGE_ICON=0xB996A84Cu, SMS_ENVELOPE=0x4B9B8F5Au;
+// The big icon that pops up over the phone widget at a place the car can enter (three cars at a car lot),
+// about 100 x 50 and growing as it appears: a tap on it enters too.
+constexpr uint32_t ENGAGE_POPUP=0x3B1B624Au;
+// The menus' left scroll arrow (26 x 26 at -268,-144 in UI_CareerCarLot.fng; the right one is 0x42AA46BD):
+// a mouse press on it opens the purchase dialog instead of the previous car, so the overlay sends the left
+// arrow key there.
+constexpr uint32_t MENU_LEFT_ARROW=0x42AA46BCu;
+struct Box{bool visible=false;float x0=0,y0=0,x1=0,y1=0;};
+std::mutex mutex;Box minimap,engage,envelope,menuLeft;
+// The player's transmission: a byte at 0x83AA79 + player * 0x28 (the player at 0x836364), 1 manual and 0
+// automatic. The race pause menu's Transmission option writes it: TRANSMISSION_MANUAL (hash 0x5F5E3886)
+// stores 1, TRANSMISSION_AUTO (0x1A2826E1) stores 0, in FUN_004fc1f0. -1 until read: the gear buttons show.
+// A drag race (its HUD_Drag.fng is loaded) counts as manual whatever the setting: the shifter showed nowhere
+// in a drag with the automatic chosen.
+int manualGears=-1;
+// Reads only committed, readable guest memory. GuestMemory::address checks the 4 GB range, not that the
+// page is committed: a pointer the game has not set up yet (packages while a level loads) points into the
+// reserved PROT_NONE space and a plain read faults the process (the 34a70a6 hang at loading). This runs
+// on the render thread while it holds the guest machine, so the committed map does not change meanwhile.
+struct Reader{
+    bool ok=true;
+    uint32_t u(uint32_t va){if(!ok||!memory->readable(va,4)){ok=false;return 0;}return read32(va);}
+    float f(uint32_t va){uint32_t v=u(va);float x;std::memcpy(&x,&v,4);return x;}
+};
+struct Found{bool seen=false,visible=false;float x=0,y=0,w=0,h=0;int copy=0,copies=0;};
+void walk(Reader& r,uint32_t object,int depth,float px,float py,bool parentHidden,Found& mask,Found& icon,Found& envelope,Found& popup,Found& arrow,int& budget){
+    for(int guard=0;object&&r.ok&&guard<2000&&budget-->0;++guard,object=r.u(object+4)){
+        uint32_t hash=r.u(object+0x10),type=r.u(object+0x18),data=r.u(object+0x2c);
+        bool hidden=parentHidden||(r.u(object+0x1c)&1u);
+        float x=px+(data?r.f(data+0x1c):0),y=py+(data?r.f(data+0x20):0);
+        if(!r.ok)return;
+        Found* hit=hash==MINIMAP_MASK?&mask:hash==ENGAGE_ICON?&icon:hash==SMS_ENVELOPE?&envelope:hash==ENGAGE_POPUP?&popup:hash==MENU_LEFT_ARROW?&arrow:nullptr;
+        // A name can be on several objects: the first shown one counts, otherwise the first one. The engage
+        // pop-up (three cars) sits in a group whose hidden bit stays set while it is drawn; only its own bit
+        // follows it (clear exactly while the car is in the place's circle, logged on the phone).
+        bool shown=hit==&popup?!(r.u(object+0x1c)&1u):!hidden;
+        if(hit&&data){++hit->copies;
+            if(!hit->seen||(!hit->visible&&shown)){float w=r.f(data+0x38),h=r.f(data+0x3c);
+                if(r.ok){int copies=hit->copies;*hit={true,shown,x,y,w,h,copies,copies};}}}
+        if(type==5&&depth<8)walk(r,r.u(object+0x64),depth+1,x,y,hidden,mask,icon,envelope,popup,arrow,budget);
+    }
+}
+Box box(const Found& f,float grow){
+    Box b;if(!f.seen)return b;
+    float x=f.x,y=f.y;nfs_widescreen_hud_point(&x,&y);
+    b.visible=f.visible;b.x0=x-f.w/2-grow;b.y0=y-f.h/2-grow;b.x1=x+f.w/2+grow;b.y1=y+f.h/2+grow;return b;
+}
+// Only while driving (the driving key map is installed: no level is loading) and only packages named
+// HUD_* (HUD_SingleRace.fng and the other modes' HUDs), twice a second.
+void update(){
+    // Outside driving the boxes go: the last engage pop-up stayed over the dealer's left arrow and a tap
+    // there sent Enter (buy) instead of the previous car.
+    bool driving=inputDrivingMode.load();
+    auto started=std::chrono::steady_clock::now();
+    Reader r;Found mask,icon,envelope,popup,arrow;int seen=0;bool drag=false;
+    uint32_t manager=r.u(0x008384C4u),engine=manager?r.u(manager+8):0;
+    if(engine)for(uint32_t list:{0xe4u,0xf4u})
+        for(uint32_t package=r.u(engine+list),guard=0;r.ok&&package&&guard<64;package=r.u(package+4),++guard){
+            uint32_t name=r.u(package+0x0c);
+            if(!r.ok||!name)break;
+            uint32_t prefix=r.u(name);   // "HUD_" as a little-endian word
+            if(!r.ok)break;
+            // HUD_* while driving; UI_* (the menus) for the left arrow, in either key map (the car lot has
+            // both).
+            if(!(driving&&prefix==0x5F445548u)&&(prefix&0xFFFFFFu)!=0x5F4955u)continue;
+            if(prefix==0x5F445548u&&r.u(name+4)==0x67617244u)drag=true;   // HUD_Drag.fng: drag races shift by hand
+            int budget=3000;walk(r,r.u(package+0x4c),0,0,0,false,mask,icon,envelope,popup,arrow,budget);seen+=3000-budget;
+        }
+#ifdef NFS_DIAGNOSTICS
+    {static int logged=0;if(logged<40){++logged;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD targets scan: %d objects, %lld us, %s",seen,
+            (long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count(),r.ok?"ok":"stopped at an unreadable pointer");}}
+#else
+    (void)started;(void)seen;
+#endif
+    if(!r.ok)return;   // keep the last boxes
+    uint32_t player=r.u(0x00836364u),settings=player<2?r.u(0x0083AA78u+player*0x28u):0;   // the byte at +1
+    if(r.ok&&player<2){std::lock_guard<std::mutex> lock(mutex);manualGears=(settings>>8&0xFFu)==1||drag;}
+    if(!r.ok)return;
+    Box left;   // menus are not moved by the widescreen fix
+    if(arrow.seen&&arrow.visible){left.visible=true;left.x0=arrow.x-arrow.w/2-6;left.y0=arrow.y-arrow.h/2-6;left.x1=arrow.x+arrow.w/2+6;left.y1=arrow.y+arrow.h/2+6;}
+    // Outside driving the HUD boxes go: the last engage pop-up stayed over the dealer's left arrow and a
+    // tap there sent Enter (buy) instead of the previous car.
+    if(!driving){std::lock_guard<std::mutex> lock(mutex);minimap=engage=hud_targets::envelope=Box{};menuLeft=left;return;}
+    Box map=box(mask,10);   // the ring around the mask
+    Box enter=box(icon,4),pop=box(popup,4);   // the engage icon, and the pop-up over it when shown
+    if(pop.visible&&enter.visible){enter.x0=std::min(enter.x0,pop.x0);enter.y0=std::min(enter.y0,pop.y0);enter.x1=std::max(enter.x1,pop.x1);enter.y1=std::max(enter.y1,pop.y1);}
+    else if(pop.visible)enter=pop;
+    std::lock_guard<std::mutex> lock(mutex);minimap=map;engage=enter;hud_targets::envelope=box(envelope,4);menuLeft=left;
+}
+}
+void guestHudTargets(float out[21]){
+    std::lock_guard<std::mutex> lock(hud_targets::mutex);
+    const hud_targets::Box* boxes[4]={&hud_targets::minimap,&hud_targets::engage,&hud_targets::envelope,&hud_targets::menuLeft};
+    for(int i=0;i<4;++i){out[i*5]=boxes[i]->visible?1.f:0.f;out[i*5+1]=boxes[i]->x0;out[i*5+2]=boxes[i]->y0;out[i*5+3]=boxes[i]->x1;out[i*5+4]=boxes[i]->y1;}
+    out[20]=float(hud_targets::manualGears);
+}
+unsigned guestFrameIntervals(uint32_t* out,unsigned capacity){
+    uint32_t next=frameIntervalNext.load(std::memory_order_relaxed);
+    unsigned count=std::min<unsigned>({capacity,unsigned(frameIntervals.size()),next});
+    for(unsigned i=0;i<count;++i)out[i]=frameIntervals[(next-count+i)%frameIntervals.size()].load(std::memory_order_relaxed);
+    return count;
+}
 void setGuestFrameLimit(unsigned framesPerSecond){
     frameLimit=(framesPerSecond>=30&&framesPerSecond<=240)?framesPerSecond:0;
     // The game paces itself to 1/60 s; let it run at the cap (uncapped: the 120 Hz display).
@@ -959,9 +1263,27 @@ void setGuestFrameLimit(unsigned framesPerSecond){
 }
 void setGuestKey(unsigned scan,bool down){if(scan>=256)return;std::lock_guard<std::mutex> lock(inputMutex);if(bool(inputKeys[scan])==down)return;inputKeys[scan]=down?0x80:0;recordInputKey(scan,down);enqueueGuestKey(scan,down);}
 void clearGuestInput(){std::lock_guard<std::mutex> lock(inputMutex);for(unsigned scan=0;scan<256;++scan)if(inputKeys[scan]){recordInputKey(scan,false);enqueueGuestKey(scan,false);}inputKeys.fill(0);inputMouseButtons.fill(0);inputMouseX=inputMouseY=inputMouseZ=0;}
+// The frontend polls the cursor once per frame (0x5BF750) and only presses the element the
+// cursor already hovers: a press that arrives in the same frame as the jump to a new spot is
+// lost (a still finger never registers, a moving one does). So a touch first moves the
+// cursor and presses it two presented frames later; a release waits for the press.
+struct DeferredPointer{bool press=false,release=false;uint32_t frame=0;};
+DeferredPointer deferredPointer;uint32_t pointerFrames=0;
+void advanceDeferredPointer(){
+    std::lock_guard<std::mutex> lock(inputMutex);++pointerFrames;
+    auto& state=deferredPointer;
+    if(state.press&&int32_t(pointerFrames-state.frame)>=0){
+        state.press=false;inputMouseButtons[0]=0x80;enqueueGuestPointer(0);state.frame=pointerFrames+2;
+    }else if(!state.press&&state.release&&int32_t(pointerFrames-state.frame)>=0){
+        state.release=false;inputMouseButtons[0]=0;enqueueGuestPointer(2);
+    }
+}
 void setGuestPointer(float x,float y,int phase){
     guestPointerX=std::clamp(x,0.f,1.f);guestPointerY=std::clamp(y,0.f,1.f);
-    if(phase!=1){std::lock_guard<std::mutex> lock(inputMutex);inputMouseButtons[0]=phase==0?0x80:0;}
+    std::lock_guard<std::mutex> lock(inputMutex);auto& state=deferredPointer;
+    if(phase==0){state.press=true;state.release=false;state.frame=pointerFrames+2;inputMouseButtons[0]=0;enqueueGuestPointer(1);return;}
+    if(phase==2&&(state.press||state.release||int32_t(pointerFrames-state.frame)<0)){state.release=true;return;}
+    if(phase==2)inputMouseButtons[0]=0;
     enqueueGuestPointer(phase);
 }
 void typeGuestText(const std::vector<uint32_t>& characters){enqueueGuestText(characters);}

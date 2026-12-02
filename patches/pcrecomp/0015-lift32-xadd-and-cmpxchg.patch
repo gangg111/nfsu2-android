@@ -1,0 +1,78 @@
+From 0c6d8124f4f5e7f29ada57e0f38db8c835b6a160 Mon Sep 17 00:00:00 2001
+From: sp00nz <sp00nz@gmail.com>
+Date: Sat, 10 Oct 2026 16:11:28 -0700
+Subject: [PATCH 15/16] lift32: xadd and cmpxchg
+
+Neither was lifted, so the inlined InterlockedExchangeAdd and
+InterlockedCompareExchange of reference counts and spin locks did nothing:
+a release never dropped its count. Tiberium Wars has 21 `lock xadd` and
+`lock cmpxchg` sites. Lifted code runs under one machine lock, so the plain
+read-modify-write is already atomic. Four difftest cases, matching hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/lift/difftest.py |  9 +++++++++
+ tools/lift/lift32.py   | 27 +++++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/tools/lift/difftest.py b/tools/lift/difftest.py
+index 9a363df..e7d7b7b 100644
+--- a/tools/lift/difftest.py
++++ b/tools/lift/difftest.py
+@@ -690,6 +690,15 @@ CASES = [
+     Case('mmx.movd-gpr', bytes.fromhex('0f6e86800000000f7ec0bb785634120f6ecb0f7e4f140f7f070f7f4f080f77'), mem=SIMD_MEM),
+     Case('mmx.sse-int-ext', bytes.fromhex('0f6f46200f70c81b0fee46300f6f56300fe056380ff656280fc5c1020f7f57100f7f070f7f4f080f77'), mem=SIMD_MEM),
+     Case('mmx.pmul', bytes.fromhex('0f6f46200fd546300f6f4e200fe54e300f7f070f7f4f080f77'), mem=SIMD_MEM),
++    # lock xadd [esi], ecx: the old value comes back in ecx, flags as add
++    Case('lock.xadd', bytes.fromhex('f00fc10e'), regs={'ecx': 0xFFFFFFFF},
++         mem={SCRATCH: (1).to_bytes(4, 'little')}),
++    Case('xadd.byte', bytes.fromhex('0fc0c8'), regs={'eax': 0x7F, 'ecx': 0x01}),   # xadd al, cl
++    # lock cmpxchg [esi], ecx: equal -> [esi] = ecx; not equal -> eax = [esi]
++    Case('lock.cmpxchg.equal', bytes.fromhex('f00fb10e'), regs={'eax': 5, 'ecx': 9},
++         mem={SCRATCH: (5).to_bytes(4, 'little')}),
++    Case('lock.cmpxchg.differ', bytes.fromhex('f00fb10e'), regs={'eax': 4, 'ecx': 9},
++         mem={SCRATCH: (5).to_bytes(4, 'little')}),
+ ]
+ 
+ # Every x87 register form, i = 1 and 2, from a stack of three distinct values
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 1cd9bf5..93f21d0 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -1784,6 +1784,33 @@ class Lifter:
+         elif m == 'fldenv':
+             addr = self._fmt_mem_addr(ops[0].mem)
+             lines.append(f"_fpu_cw = MEM16({addr}); {comment}")
++        # xadd and cmpxchg, nearly always behind `lock`: the inlined
++        # InterlockedExchangeAdd / InterlockedCompareExchange of reference
++        # counts and spin locks. lift32 had neither, so a release never
++        # dropped its count (Tiberium Wars: 21 sites). Lifted code runs under
++        # one machine lock, so the plain read-modify-write is already atomic.
++        elif m == 'xadd' and len(ops) == 2:
++            a = self._fmt_read(ops[0])
++            b = self._fmt_read(ops[1])
++            lines.append(self._flag_capture(a, b, op_bits(ops[0])))
++            lines.append("_cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);")
++            lines.append(f"{{ uint32_t _old = {a}, _sum = {a} + {b}; {self._fmt_write(ops[1], '_old')}; "
++                         f"{self._fmt_write(ops[0], '_sum')}; }} {comment}")
++            self._flag_state = ('add', "_flag_a, _flag_b")
++
++        elif m == 'cmpxchg' and len(ops) == 2:
++            # Compare the accumulator with the destination (flags as cmp);
++            # equal: the destination takes the source, else the accumulator
++            # takes the destination.
++            bits = op_bits(ops[0])
++            acc, acc_w = {32: ('eax', 'eax = _d'), 16: ('LO16(eax)', 'SET_LO16(eax, _d)'),
++                          8: ('LO8(eax)', 'SET_LO8(eax, _d)')}[bits]
++            d = self._fmt_read(ops[0])
++            lines.append(self._flag_capture(acc, d, bits))
++            lines.append("_cf = (uint32_t)((uint32_t)_flag_a < (uint32_t)_flag_b);")
++            lines.append(f"{{ uint32_t _d = {d}; if ({acc} == _d) {{ {self._fmt_write(ops[0], self._fmt_read(ops[1]))}; }} "
++                         f"else {{ {acc_w}; }} }} {comment}")
++            self._flag_state = ('cmp', "_flag_a, _flag_b")
+ 
+         elif m == 'sahf':
+             # SF ZF AF PF CF <- ah bits 7 6 4 2 0. This was a comment, so a
+-- 
+2.53.0.windows.1
+

@@ -1,0 +1,6 @@
+# Guest functions the host may take over (recomp_lookup_manual); their lifted
+# bodies stay as sub_<VA>_lifted and run when the host declines (A/B switch
+# /sdcard/nfsu2/fx_translated, and the differential self-test).
+# VA        what
+0x00640C02  static D3DXCreateEffectFromResourceA: native ID3DXEffect (d3dx_bridge.inc)
+0x00640AAC  static D3DXCreateEffectPool: native ID3DXEffectPool

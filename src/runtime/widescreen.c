@@ -39,6 +39,14 @@ static float s_frame_time = 0.0f;
 /* FOV multipliers chosen per view at 0x5C7F64 and applied at its three
  * reads of the 1.0/0.5/1.0 constants (the mod repoints those operands). */
 static double s_fov_scale[3] = {1.0, 1.0, 1.0};
+/* Displays narrower than 4:3 (the unfolded inner screen of a foldable, about
+ * 1.1:1): Vert+ instead of the mod's Hor- crop. The front end keeps its 640
+ * units across and the 480-line layout is centred in the taller screen
+ * (0x79AC14 = 2/height units, plus s_vert_offset at the hooks after each
+ * `fmul [0x79AC14]` of a position); the race camera keeps the 4:3 horizontal
+ * view and widens the vertical one. */
+static float s_vert_units = 480.0f;     /* FE height in 640-wide units */
+static float s_vert_offset = 0.0f;      /* added to y*scaleY before the -1 */
 
 static float rdf(uint32_t va) { uint32_t v = MEM32(va); float f; memcpy(&f, &v, 4); return f; }
 static void wrf(uint32_t va, float f) { uint32_t v; memcpy(&v, &f, 4); MEM32(va) = v; }
@@ -88,12 +96,14 @@ static void adjust_mem_pair(uint32_t vx, uint32_t vy) {
  * SPEED2.EXE build, chosen at lift and compile time with NFSU2_EXE_BUILD:
  * the documented build (default, README "Tested Game Build") or f4bb0d99
  * (R36S port, PR #683), whose code sits at other addresses. */
-enum { HUD_A0, HUD_74A, HUD_84, HUD_94, HUD_74B, HUD_1A0, HUD_GLOBAL, MIRROR_R1, MIRROR_L1, MIRROR_L2, MIRROR_R2, BORDER_38, BORDER_48, BORDER_2C, BORDER_3C, RADAR_W30, RADAR_W40, RADAR_H44, RADAR_H54, HUD_HOOK, BLIPS_HOOK, HUD_HOOK2, STOP_SIGN, FMV_QUAD, FOV_SCALE, FOV_CONST1, FOV_CONST2, FOV_CONST3, FRAME_TIME, SITE_COUNT };
+enum { HUD_A0, HUD_74A, HUD_84, HUD_94, HUD_74B, HUD_1A0, HUD_GLOBAL, MIRROR_R1, MIRROR_L1, MIRROR_L2, MIRROR_R2, BORDER_38, BORDER_48, BORDER_2C, BORDER_3C, RADAR_W30, RADAR_W40, RADAR_H44, RADAR_H54, HUD_HOOK, BLIPS_HOOK, HUD_HOOK2, STOP_SIGN, FMV_QUAD, FOV_SCALE, FOV_CONST1, FOV_CONST2, FOV_CONST3, FRAME_TIME, FE_Y1, FE_Y2, FE_Y3, FE_Y4, FE_Y5, FE_Y6, SITE_COUNT };
 static const uint32_t k_sites[SITE_COUNT] = {
 #if defined(NFSU2_EXE_F4BB0D99)
     0x0051B05Fu, 0x0053655Cu, 0x0053672Du, 0x0053695Du, 0x00536CA5u, 0x0050B099u, 0x0048B5D4u, 0x005CBDCDu, 0x005CBDDDu, 0x005CBDEDu, 0x005CBDFDu, 0x005CBBC9u, 0x005CBBD9u, 0x005CBB5Du, 0x005CBB75u, 0x005C6F3Eu, 0x005C6F4Eu, 0x005C6F56u, 0x005C6F66u, 0x0051AE28u, 0x0051D2E5u, 0x004C6589u, 0x00504D5Fu, 0x005366C2u, 0x005C7C34u, 0x005C7CBEu, 0x005C7CD0u, 0x005C7CF5u, 0x005D2962u,
+    0, 0, 0, 0, 0, 0,   /* Vert+ sites not located in this build */
 #else
     0x0051B3CFu, 0x005368CCu, 0x00536A9Du, 0x00536CCDu, 0x00537015u, 0x0050B4F9u, 0x0048B644u, 0x005CC0FDu, 0x005CC10Du, 0x005CC11Du, 0x005CC12Du, 0x005CBEF9u, 0x005CBF09u, 0x005CBE8Du, 0x005CBEA5u, 0x005C726Eu, 0x005C727Eu, 0x005C7286u, 0x005C7296u, 0x0051B198u, 0x0051D655u, 0x004C6759u, 0x0050516Fu, 0x00536A32u, 0x005C7F64u, 0x005C7FEEu, 0x005C8000u, 0x005C8025u, 0x005D2C12u,
+    0x0050DD6Fu, 0x0050DD9Fu, 0x005C5093u, 0x005C50E7u, 0x005C5160u, 0x005C51DCu,
 #endif
 };
 #if defined(NFSU2_EXE_F4BB0D99)
@@ -115,21 +125,46 @@ void nfs_widescreen_set_resolution(unsigned width, unsigned height) {
     if (!s_enabled || !width || !height) return;
     s_width = (float)width; s_height = (float)height;
     s_aspect = s_width / s_height;
-    hud_scale_x = (1.0f / s_width * (s_height / 480.0f)) * 2.0f;
-    s_hud_pos_x = 640.0f / (640.0f * hud_scale_x);
-    /* HudAspectRatioConstraint = Auto: -CalculateWidescreenOffset(W, H, 640, 480). */
-    s_hud_offset = -((640.0f / 2.0f) - (480.0f / 2.0f) * s_aspect);
+    if (s_aspect < 4.0f / 3.0f) {
+        /* Vert+: the original 640 units across, the height grows. */
+        hud_scale_x = 2.0f / 640.0f;
+        s_hud_pos_x = 320.0f;
+        s_hud_offset = 0.0f;
+        s_vert_units = 640.0f / s_aspect;
+    } else {
+        hud_scale_x = (1.0f / s_width * (s_height / 480.0f)) * 2.0f;
+        s_hud_pos_x = 640.0f / (640.0f * hud_scale_x);
+        /* HudAspectRatioConstraint = Auto: -CalculateWidescreenOffset(W, H, 640, 480). */
+        s_hud_offset = -((640.0f / 2.0f) - (480.0f / 2.0f) * s_aspect);
+        s_vert_units = 480.0f;
+    }
+    /* y=240 lands on the screen centre: 240*scaleY - 1 + offset = 0. */
+    s_vert_offset = 1.0f - 240.0f * (2.0f / s_vert_units);
+    wrf(0x0079AC14u, 2.0f / s_vert_units);      /* fmul [1/240] of FE Y */
     wrf(HUD_SCALE_X, hud_scale_x);              /* fld [fHudScaleX] */
     wrf(0x00797D50u, s_hud_pos_x);              /* fsub [fHudPosX] */
     wrf(0x00797D58u, s_hud_pos_x * 2.0f);       /* fmul [fHudPosX_x2] */
     /* Dyno result graph origin (float[2]). */
-    wrf(0x007FA3C0u, 79.0f + ((480.0f * s_aspect) - 640.0f) / 2.0f);
+    wrf(0x007FA3C0u, 79.0f + (s_aspect < 4.0f / 3.0f ? 0.0f : ((480.0f * s_aspect) - 640.0f) / 2.0f));
     wrf(0x007FA3C4u, 60.0f);
 }
 
 int nfs_widescreen_hud_entries(void) { return (int)s_hud_count; }
 
+/* Touch: the game turns the cursor into 480 lines of the window height
+ * (0x4EC368: y / height * 480); under Vert+ those lines are the centred band. */
+float nfs_widescreen_pointer_y(float y) {
+    float lines;
+    if (s_vert_units <= 480.0f) return y;
+    lines = y * s_vert_units - (s_vert_units - 480.0f) / 2.0f;
+    lines /= 480.0f;
+    return lines < 0.0f ? 0.0f : lines > 1.0f ? 1.0f : lines;
+}
+
 void nfs_widescreen_set_minimap_offset(float dy) { s_minimap_dy = dy; }
+
+/* Where a HUD element centred at (x, y) is drawn: the same move as at the HUD hooks. */
+void nfs_widescreen_hud_point(float* x, float* y) { if (s_enabled) widescreen_hud(x, y); }
 
 /* FPSLimit (the mod's Misc.ixx): the game paces its main loop with a fixed
  * frame time of 1/60 s. SetFrameRate (0x576CB0) stores 1/fps in 0x865558 and
@@ -141,7 +176,11 @@ void nfs_widescreen_set_frame_rate(unsigned fps) {
     s_frame_time = fps >= 30 ? 1.0f / (float)fps : 0.0f;
 }
 
+static unsigned s_presented;
+unsigned nfs_widescreen_frame(void) { return s_presented; }
+
 void nfs_widescreen_apply_frame_rate(void) {
+    ++s_presented;
     if (s_frame_time <= 0.0f) return;
     if (rdf(0x00865558u) != s_frame_time) {
         wrf(0x00865558u, s_frame_time);   /* main loop pacing (SetFrameRate) */
@@ -153,7 +192,58 @@ void nfs_widescreen_apply_frame_rate(void) {
 
 static void set_esp_float(uint32_t offset, float value) { wrf(g_esp + offset, value); }
 
+/* 0x58712B: `call 0x5869A0` sending the EA Nation "acct" (create account)
+ * request; [esp+4] is its plain tagged-field text ("KEY=value\n"...), which the
+ * wire carries encrypted. Logged with the password masked. */
+#ifdef __ANDROID__
+#include <android/log.h>
+int nfsRuntimeLog(int priority, const char *tag, const char *format, ...);  /* logcat + game.log */
+#ifdef NFS_DIAGNOSTICS
+static void log_acct_request(void) {
+    uint32_t text = MEM32(g_esp + 4);
+    char line[512]; size_t n = 0;
+    for (uint32_t i = 0; i < 0x300 && n + 4 < sizeof line; ++i) {
+        char c = (char)MEM8(text + i);
+        if (!c) break;
+        line[n++] = c == '\n' ? '|' : (c >= 32 && c < 127) ? c : '.';
+    }
+    line[n] = 0;
+    char *pass = strstr(line, "PASS=");
+    if (pass) { char *end = strchr(pass, '|'); size_t tail = end ? strlen(end) : 0;
+        memmove(pass + 8, end ? end : pass + strlen(pass), tail + 1); memcpy(pass + 5, "***", 3); }
+    nfsRuntimeLog(ANDROID_LOG_INFO, "NFSU2", "EA Nation acct request: %s", line);
+}
+#endif
+void nfs_note_acct_request(void);
+uint32_t nfs_acct_lost_text(void);
+void nfs_world_dialog(int state);
+#endif
+
 void recomp_hook(uint32_t va) {
+#ifdef __ANDROID__
+    if (va == 0x0058712Bu) {
+#ifdef NFS_DIAGNOSTICS
+        log_acct_request();
+#endif
+        nfs_note_acct_request();
+        return;
+    }
+    /* 0x4FFA89: GetLocalizedString(hash) just got the text (eax); [esp+4] is the
+     * hash. The lost-connection text right after an acct request names the cause. */
+    if (va == 0x004FFA89u) {
+        if (MEM32(g_esp + 4) == 0x3F920248u) { uint32_t text = nfs_acct_lost_text(); if (text) g_eax = text; }
+        return;
+    }
+    /* SMS dialogs over free roam (0x4976B0 opens, 0x4977C0 and 0x497730 close): the touch
+     * overlay and the gamepad answer them like menus while the driving key map stays. */
+    if (va == 0x004976CBu) { nfs_world_dialog(1); return; }
+    if (va == 0x00497705u) { nfs_world_dialog(2); return; }
+    if (va == 0x004977CFu) { nfs_world_dialog(0); return; }
+    if (va == 0x00497735u) { nfs_world_dialog(-2); return; }
+#else
+    if (va == 0x0058712Bu || va == 0x004FFA89u || va == 0x004976CBu || va == 0x00497705u ||
+        va == 0x004977CFu || va == 0x00497735u) return;
+#endif
     int site = 0;
     while (site < SITE_COUNT && k_sites[site] != va) ++site;
     if (!s_enabled && site != FRAME_TIME) return;
@@ -213,7 +303,14 @@ void recomp_hook(uint32_t va) {
     case FOV_SCALE: {
         uint32_t view = g_ecx;
         double hor = 1.0 / (s_aspect / (4.0 / 3.0));
-        if (view == 1 || view == 4) { s_fov_scale[0] = hor; s_fov_scale[1] = 0.43511; s_fov_scale[2] = 1.22; }
+        if (view == 1 || view == 4) {
+            s_fov_scale[1] = 0.43511;
+            /* Term 0 is the horizontal scale, term 2 the vertical one: wider
+             * than 4:3 widens the horizontal view (the mod's Hor+), narrower
+             * keeps it and widens the vertical view (Vert+). */
+            if (s_aspect < 4.0 / 3.0) { s_fov_scale[0] = 1.0; s_fov_scale[2] = 1.22 * (s_aspect / (4.0 / 3.0)); }
+            else { s_fov_scale[0] = hor; s_fov_scale[2] = 1.22; }
+        }
         else { s_fov_scale[0] = 1.0; s_fov_scale[1] = 0.5; s_fov_scale[2] = 1.0; }
         g_st[0] = view == 3 ? 0.45 : 1.0;   /* rear-view mirror */
         break;
@@ -224,6 +321,8 @@ void recomp_hook(uint32_t va) {
     case FOV_CONST3: g_st[0] *= s_fov_scale[2] / rdf(0x00784250u); break;
     /* FPSLimit: eDisplayFrame pushes 1/60 s as the particle step. */
     case FRAME_TIME: if (s_frame_time > 0.0f) set_esp_float(0x0, s_frame_time); break;
+    /* Vert+: ST0 = y * scaleY of an FE position, before its `- 1.0`. */
+    case FE_Y1: case FE_Y2: case FE_Y3: case FE_Y4: case FE_Y5: case FE_Y6: g_st[0] += s_vert_offset; break;
     default: break;
     }
 }

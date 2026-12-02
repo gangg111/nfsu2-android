@@ -3,3 +3,6 @@
 # VA        reason
 0x006F5FC5  Cyrix probe (sahf/div/lahf): DIV flags are undefined and not modelled
 0x0075CFD0  CRT memcpy/memmove: computed jumps into unrolled blocks are not all lifted entries
+0x0050B460  front-end mouse arrow draw: no-op, touch has no visible cursor
+0x0050CD00  front-end PointInRect: touch reach around short labels (nearest rect wins)
+0x0052D020  front-end IsPointOverObject: same touch reach for every FE button

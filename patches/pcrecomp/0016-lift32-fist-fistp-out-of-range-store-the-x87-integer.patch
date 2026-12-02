@@ -1,0 +1,165 @@
+From 58661035fdf16390b4e554e2b0383d832f829352 Mon Sep 17 00:00:00 2001
+From: Artur <gangg111@tlen.pl>
+Date: Mon, 30 Nov 2026 23:45:41 +0100
+Subject: [PATCH 16/16] lift32: fist/fistp out of range store the x87 integer
+ indefinite
+
+A C cast of an out-of-range double is undefined and differs per host:
+ARM64 wraps a word store and saturates a dword, where x87 stores 0x8000 /
+0x80000000. NFS Most Wanted's mixer (0x4E179C) stores each sample with
+fistp word and clamps only when it reads back 0x8000, so on ARM64 loud
+samples wrapped into audible clicks (272 in 40 s of driving, 13 after).
+
+fp_to_i16/fp_to_i32 store the indefinite value, fistp qword gets INT64_MIN,
+and RECOMP_COUNT_INDEFINITE lets diagnostic builds count each such store.
+tests/test_lift32.py checks the emitted helpers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/recomp32/recomp_types.h | 49 +++++++++++++++++++++++++++++++--
+ tests/test_lift32.py            | 39 ++++++++++++++++++++++++++
+ tools/lift/lift32.py            |  7 +++--
+ 3 files changed, 90 insertions(+), 5 deletions(-)
+ create mode 100644 tests/test_lift32.py
+
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 5286bd3..9d56dd3 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -942,10 +942,36 @@ static inline double fp_round_cw(double v, uint16_t cw) {
+     }
+ }
+ #define fp_to_int(v) fp_round_cw((v), _fpu_cw)
++/* fist/fistp store: a rounded value outside the destination (or NaN) stores the
++ * x87 "integer indefinite" (0x8000, 0x80000000, 1<<63). A C cast is undefined
++ * there and differs per host: ARM64 wraps a word store and saturates a dword.
++ * NFS Most Wanted's mixer (0x4E179C) stores each sample with fistp word and
++ * clamps only when it reads back 0x8000; wrapped values were audible clicks. */
++/* RECOMP_COUNT_INDEFINITE (diagnostic builds): report each indefinite store to
++ * the same counter as the sanitizer's float-cast-overflow checks, so a site this
++ * fixed stays visible in the host-divergence log. */
++#ifdef RECOMP_COUNT_INDEFINITE
++void __ubsan_handle_float_cast_overflow_minimal(void);
++#define RECOMP_INDEFINITE() __ubsan_handle_float_cast_overflow_minimal()
++#else
++#define RECOMP_INDEFINITE() ((void)0)
++#endif
++static inline int16_t fp_i16_store(double r) {
++    if (r >= -32768.0 && r <= 32767.0) return (int16_t)r;
++    RECOMP_INDEFINITE(); return (int16_t)0x8000;
++}
++static inline int32_t fp_i32_store(double r) {
++    if (r >= -2147483648.0 && r <= 2147483647.0) return (int32_t)r;
++    RECOMP_INDEFINITE(); return (int32_t)0x80000000u;
++}
++#define fp_to_i16(v) fp_i16_store(fp_to_int(v))
++#define fp_to_i32(v) fp_i32_store(fp_to_int(v))
+ 
+ /* fistp qword: the exact shadow while st0 is still the value fild loaded. */
+ static inline int64_t fp_st0_to_i64(double v0, int64_t shadow, uint16_t cw) {
+-    return (v0 == (double)shadow) ? shadow : (int64_t)fp_round_cw(v0, cw);
++    if (v0 == (double)shadow) return shadow;
++    double r = fp_round_cw(v0, cw);
++    return (r >= -9223372036854775808.0 && r < 9223372036854775808.0) ? (int64_t)r : INT64_MIN;
+ }
+ 
+ /* The 80-bit extended format, for `fld/fstp xword`. The model's stack is
+@@ -997,7 +1023,26 @@ static inline void CPUID_impl(uint32_t eax_val, uint32_t ebx_val, uint32_t ecx_v
+     if (eax_val == 0x80000001u) g_edx &= g_cpuid_edx_ext;
+     (void)ebx_val; (void)edx_val;
+ #else
+-    (void)eax_val; (void)ebx_val; (void)ecx_val; (void)edx_val;
++    /* No host CPUID (ARM): left alone, the registers kept whatever they held,
++     * so D3DX's feature test (leaf 1, edx bit 23 MMX / 25 SSE) read garbage.
++     * Report a fixed Intel CPU with what the lifter implements: MMX, SSE, SSE2,
++     * CMOV, CX8, TSC; no SSE3 (fisttp is refused) and no 3DNow! (refused). */
++    (void)ebx_val; (void)edx_val;
++    g_eax = g_ebx = g_ecx = g_edx = 0;
++    if (eax_val == 0) {
++        g_eax = 1; g_ebx = 0x756E6547u; g_edx = 0x49656E69u; g_ecx = 0x6C65746Eu;  /* "GenuineIntel" */
++    } else if (eax_val == 1) {
++        g_eax = 0x000006F6u;                                   /* family 6 model 15 (Core 2) */
++        g_ebx = 0x00010800u;                                   /* 1 logical CPU, 64-byte CLFLUSH */
++        g_edx = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) /* FPU TSC CX8 CMOV */
++              | (1u << 19) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26); /* CLFSH MMX FXSR SSE SSE2 */
++        g_edx &= g_cpuid_edx1; g_ecx &= g_cpuid_ecx1;
++    } else if (eax_val == 0x80000000u) {
++        g_eax = 0x80000001u;
++    } else if (eax_val == 0x80000001u) {
++        g_edx = 0;                                             /* no 3DNow!, no extended features */
++    }
++    (void)ecx_val;
+ #endif
+ }
+ 
+diff --git a/tests/test_lift32.py b/tests/test_lift32.py
+new file mode 100644
+index 0000000..eb222ee
+--- /dev/null
++++ b/tests/test_lift32.py
+@@ -0,0 +1,39 @@
++"""lift32: x87 integer stores (fist/fistp) keep the x87 out-of-range result.
++
++Input: raw x86-32 instruction bytes, decoded with capstone and lifted one at a
++time through Lifter.lift_instruction (the same path lift_function uses).
++"""
++import sys
++from pathlib import Path
++
++from capstone import Cs, CS_ARCH_X86, CS_MODE_32
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'lift'))
++from lift32 import Lifter  # noqa: E402
++
++
++def lift(code: bytes, address: int = 0x004E179C) -> str:
++    decoder = Cs(CS_ARCH_X86, CS_MODE_32)
++    decoder.detail = True
++    insn = next(decoder.disasm(code, address))
++    return '\n'.join(Lifter().lift_instruction(insn))
++
++
++def test_fistp_word_stores_indefinite_helper():
++    # źródło: bajty DF 5C 24 18 = "fistp word ptr [esp + 0x18]" (Intel SDM, DF /3),
++    # instrukcja z NFS MW 0x004E179C, po której gra porównuje wynik z 0x8000.
++    out = lift(bytes.fromhex('DF5C2418'))
++    assert 'MEM16(esp + 0x18) = (uint16_t)fp_to_i16(fp_pop());' in out
++    assert '(int16_t)fp_to_int' not in out
++
++
++def test_fistp_dword_stores_indefinite_helper():
++    # źródło: DB 5C 24 08 = "fistp dword ptr [esp + 8]" (Intel SDM, DB /3).
++    out = lift(bytes.fromhex('DB5C2408'))
++    assert 'MEM32(esp + 0x8) = (uint32_t)fp_to_i32(fp_pop());' in out
++
++
++def test_fist_dword_keeps_st0():
++    # źródło: DB 10 = "fist dword ptr [eax]" (Intel SDM, DB /2): bez zdjęcia ze stosu.
++    out = lift(bytes.fromhex('DB10'))
++    assert 'MEM32(eax) = (uint32_t)fp_to_i32(_st[0]);' in out
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 93f21d0..4e51fdb 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -1570,14 +1570,15 @@ class Lifter:
+                     lines.append(f"*(double*)ADDR({addr}) = _st[0]; {comment}")
+ 
+         elif m in ('fistp', 'fist'):
+-            # Round by the control word (fp_to_int), not by C's truncating cast.
++            # Round by the control word, not by C's truncating cast; out of range
++            # stores the integer indefinite (fp_to_i16/fp_to_i32), as x87 does.
+             if ops and ops[0].type == X86_OP_MEM:
+                 addr = self._fmt_mem_addr(ops[0].mem)
+                 src = 'fp_pop()' if m == 'fistp' else '_st[0]'
+                 if ops[0].size == 2:
+-                    lines.append(f"MEM16({addr}) = (int16_t)fp_to_int({src}); {comment}")
++                    lines.append(f"MEM16({addr}) = (uint16_t)fp_to_i16({src}); {comment}")
+                 elif ops[0].size == 4:
+-                    lines.append(f"MEM32({addr}) = (uint32_t)(int32_t)fp_to_int({src}); {comment}")
++                    lines.append(f"MEM32({addr}) = (uint32_t)fp_to_i32({src}); {comment}")
+                 else:
+                     pop = ' (void)fp_pop();' if m == 'fistp' else ''
+                     lines.append(f"{{ int64_t _q = fp_st0_to_i64(_st[0], g_st_i64[0], _fpu_cw);{pop} "
+-- 
+2.53.0.windows.1
+

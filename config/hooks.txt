@@ -34,3 +34,15 @@
 0x005C8000  FixFOV constant 2 (fmul 0.5)
 0x005C8025  FixFOV constant 3 (fdivr 1.0)
 0x005D2C12  particle frame time pushed as 1/60 (FPSLimit; push 0x3C888889)
+0x0050DD6F  FE text quad Y after fmul [1/240]: Vert+ centring on displays narrower than 4:3
+0x0050DD9F  FE text quad Y after fmul [1/240] (second corner)
+0x005C5093  FE quad corner 0 Y after fmul [1/240]
+0x005C50E7  FE quad corner 1 Y after fmul [1/240]
+0x005C5160  FE quad corner 2 Y after fmul [1/240]
+0x005C51DC  FE quad corner 3 Y after fmul [1/240]
+0x0058712B  diagnostics: log the plain EA Nation "acct" request (password masked) before it is encrypted
+0x004FFA89  GetLocalizedString result: lost-connection text right after an "acct" request names the taken account name
+0x004976CB  free-roam SMS message dialog opened (0x83632C = 1), for the touch overlay
+0x00497705  free-roam SMS mailbox opened (0x83632C = 2), for the touch overlay
+0x004977CF  free-roam dialog closed (0x83632C = 0), for the touch overlay
+0x00497735  free-roam SMS mailbox closed without clearing 0x83632C, for the touch overlay

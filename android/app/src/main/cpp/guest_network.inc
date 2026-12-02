@@ -126,6 +126,34 @@ void noteIcmpSend(Socket& socket,const void* data,uint32_t length){
     auto* bytes=static_cast<const uint8_t*>(data);
     if(socket.icmp&&length>=8)socket.icmpId=uint16_t(bytes[4]<<8|bytes[5]);
 }
+// EA Nation stream diagnostics: each TCP message is {char cmd[4]; uint32 sub;
+// uint32 length (big-endian, header included); "KEY=value\n"...}. Logs the
+// command and its text with password fields masked; an end of stream and a hard
+// error are always logged. Diagnostic builds only (NFS_DIAGNOSTICS).
+#ifndef NFS_DIAGNOSTICS
+void noteStream(uint32_t,const char*,const void*,ssize_t){}
+#else
+unsigned streamLines=0;
+void noteStream(uint32_t handle,const char* direction,const void* data,ssize_t bytes){
+    if(bytes==0){NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Winsock: %08x %s: the server closed the connection",handle,direction);return;}
+    if(bytes<0){int error=errno;if(error!=EAGAIN&&error!=EWOULDBLOCK)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Winsock: %08x %s failed: %s",handle,direction,std::strerror(error));errno=error;return;}
+    if(streamLines>=400)return;
+    ++streamLines;
+    auto* p=static_cast<const uint8_t*>(data);
+    std::string text;
+    for(ssize_t i=0;i<bytes&&text.size()<240;++i){
+        uint8_t c=p[i];
+        text+= c=='\n'?'|':c>=32&&c<127?char(c):'.';
+    }
+    for(const char* key:{"PASS=","PWD=","PASSWORD="}){
+        for(size_t at=0;(at=text.find(key,at))!=std::string::npos;){
+            size_t from=at+std::strlen(key),to=text.find('|',from);if(to==std::string::npos)to=text.size();
+            text.replace(from,to-from,"***");at=from+3;
+        }
+    }
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: %08x %s %d B: %s",handle,direction,int(bytes),text.c_str());
+}
+#endif
 // Peer-to-peer diagnostics: the first datagrams of each socket and every hard error.
 std::string describe(const sockaddr_storage& address){
     if(address.ss_family!=AF_INET)return "?";
@@ -259,6 +287,9 @@ void socketConnect(){
 }
 void socketShutdown(){
     auto* socket=net::find(arg(0));if(!socket){ret(net::fail(net::wsaEnotsock),2);return;}
+#ifdef NFS_DIAGNOSTICS
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: shutdown %08x how=%u from %08x",arg(0),arg(1),read32(g_esp));
+#endif
     ret(::shutdown(socket->fd,int(arg(1)))?net::failErrno():0,2);
 }
 void socketSend(){
@@ -267,6 +298,7 @@ void socketSend(){
     const void* data=length?ptr(buffer,length):nullptr;
     net::noteIcmpSend(*socket,data,length);
     ssize_t sent=net::blocking(*socket,POLLOUT,socket->sendTimeout,[&](int fd){return ::send(fd,data,length,int(flags&7)|MSG_NOSIGNAL);});
+    if(length)net::noteStream(arg(0),"send",data,sent);
     ret(sent<0?net::failErrno():uint32_t(sent),4);
 }
 void socketSendTo(){
@@ -298,6 +330,7 @@ void socketRecv(){
     }
     void* data=length?ptr(buffer,length):nullptr;
     ssize_t received=net::blocking(*socket,POLLIN,socket->recvTimeout,[&](int fd){return ::recv(fd,data,length,int(flags&3));});
+    if(length)net::noteStream(arg(0),"recv",data,received);
     ret(received<0?net::failErrno():uint32_t(received),4);
 }
 void socketRecvFrom(){

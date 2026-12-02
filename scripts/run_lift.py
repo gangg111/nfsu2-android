@@ -107,6 +107,9 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
     cfg = os.path.join(HERE, "..", "config")
     overrides = read_va_list(os.path.join(cfg, "overrides.txt"))
     excluded = read_va_list(os.path.join(cfg, "exclude.txt"))
+    # Intercepts: the host may take the call (recomp_lookup_manual), otherwise
+    # the lifted body runs, kept as sub_<VA>_lifted (A/B switch, self-tests).
+    intercepts = read_va_list(os.path.join(cfg, "intercepts.txt"))
     # Each SPEED2.EXE build has its own hook sites (config/hooks-<build>.txt);
     # NFSU2_EXE_BUILD selects one, the documented build uses hooks.txt.
     build = os.environ.get("NFSU2_EXE_BUILD", "")
@@ -149,6 +152,17 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
                 code = (f"/* OVERRIDE: {overrides[a]} */\n"
                         f"void sub_{a:08X}(void) {{ recomp_func_t _f = recomp_lookup_manual(0x{a:08X}u);"
                         f" if (_f) {{ _f(); return; }} RECOMP_UNIMPL(0x{a:08X}u, \"override missing\"); }}")
+                stats["overridden"] += 1
+            elif a in intercepts:
+                f = rebuild(md, img, base, fd)
+                body = lifter.lift_function(f)
+                head = f"void sub_{a:08X}(void)"
+                if body.count(head) != 1:
+                    raise RuntimeError(f"intercept 0x{a:08X}: unexpected lifted signature")
+                code = (f"/* INTERCEPT: {intercepts[a]} */\n"
+                        + body.replace(head, f"static void sub_{a:08X}_lifted(void)")
+                        + f"\nvoid sub_{a:08X}(void) {{ recomp_func_t _f = recomp_lookup_manual(0x{a:08X}u);"
+                        f" if (_f) {{ _f(); return; }} sub_{a:08X}_lifted(); }}")
                 stats["overridden"] += 1
             elif a in excluded:
                 code = (f"/* EXCLUDED: {excluded[a]} */\n"

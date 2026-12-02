@@ -29,14 +29,32 @@ public final class GameActivity extends NativeActivity {
     static { System.loadLibrary("nfsu2_android"); }
     private boolean requested;
     private boolean foreground;
+    // Power log (with the bridge profile flag): the battery's instantaneous
+    // current every 5 s, which adb cannot read without root. Samsung reports
+    // CURRENT_NOW in mA or uA depending on the model, so the raw value is logged.
+    private final android.os.Handler powerHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable powerSample = new Runnable() {
+        @Override public void run() {
+            android.os.BatteryManager battery = (android.os.BatteryManager) getSystemService(BATTERY_SERVICE);
+            Intent state = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            int voltage = state == null ? -1 : state.getIntExtra(android.os.BatteryManager.EXTRA_VOLTAGE, -1);
+            int plugged = state == null ? -1 : state.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1);
+            android.util.Log.i("NFSU2", "Power sample: current_now=" + battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                    + " voltage_mV=" + voltage + " plugged=" + plugged);
+            powerHandler.postDelayed(this, 5000);
+        }
+    };
+    private static boolean powerLogEnabled() { return new java.io.File("/sdcard/nfsu2/bridge_profile").exists(); }
     private TextView status;
     private PopupWindow statusWindow;
     private PopupWindow controlsWindow;
     private RacingControlsView touchControls;
-    private boolean statusHidden;
+    private boolean statusHidden = true;   // status messages go to logcat only, never on screen
     private Runnable statusHideTask;
     private static native void nativeKey(int scan, boolean down);
     private static native boolean nativeDrivingControls();
+    private static native boolean nativeTextFieldActive();
+    private boolean textFieldActive;
     private static native boolean nativeGamepadUsed();
     private static native String nativeTakeNotice();
     private final boolean[] touchKeys=new boolean[256],sentKeys=new boolean[256];
@@ -62,33 +80,22 @@ public final class GameActivity extends NativeActivity {
         boolean held=touchKeys[scan]||(scan==0xcb&&tiltLeft)||(scan==0xcd&&tiltRight);
         if(sentKeys[scan]!=held) {sentKeys[scan]=held;nativeKey(scan,held);}
     }
-    private void setTouchKey(int scan,boolean down) {touchKeys[scan]=down;sendCombinedKey(scan);}
+    private void setTouchKey(int scan,boolean down) {
+        // The game's text field (0x551270) cancels only on the typed character 27, not on the DirectInput
+        // Escape key: with the field open, X types Esc into it instead (and puts the keyboard away).
+        if(scan==0x01&&(down?nativeTextFieldActive():escTyped)) {
+            if(down){escTyped=true;nativeTypeChars(new int[]{27});hideTyping();}else escTyped=false;
+            return;
+        }
+        touchKeys[scan]=down;sendCombinedKey(scan);
+    }
+    private boolean escTyped;
     private void setTiltKeys(boolean left,boolean right) {tiltLeft=left;tiltRight=right;sendCombinedKey(0xcb);sendCombinedKey(0xcd);}
     private void updateTiltSensor() {
         if(tiltSensors==null)return;tiltSensors.unregisterListener(tiltListener);setTiltKeys(false,false);
         if(foreground&&tiltEnabled&&tiltSensor!=null) {
             tiltCalibrate=true;tiltSensors.registerListener(tiltListener,tiltSensor,android.hardware.SensorManager.SENSOR_DELAY_GAME);
         }
-    }
-    private void showTiltOptions() {
-        if(tiltSensor==null) {Toast.makeText(this,"Este dispositivo no dispone de acelerómetro",Toast.LENGTH_LONG).show();return;}
-        android.content.SharedPreferences options=getSharedPreferences("touch_layouts_v1",MODE_PRIVATE);
-        LinearLayout form=new LinearLayout(this);form.setOrientation(LinearLayout.VERTICAL);form.setPadding(dp(24),dp(8),dp(24),dp(8));
-        CheckBox enabled=new CheckBox(this);enabled.setText("Girar inclinando el celular");enabled.setChecked(tiltEnabled);form.addView(enabled);
-        CheckBox invert=new CheckBox(this);invert.setText("Invertir dirección");invert.setChecked(tiltInvert);form.addView(invert);
-        TextView label=new TextView(this);label.setText("Sensibilidad: "+tiltSensitivity+"×");form.addView(label);
-        android.widget.SeekBar sensitivity=new android.widget.SeekBar(this);sensitivity.setMax(30);sensitivity.setProgress(Math.round(tiltSensitivity*10)-10);form.addView(sensitivity);
-        sensitivity.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-            public void onStartTrackingTouch(android.widget.SeekBar bar) {}public void onStopTrackingTouch(android.widget.SeekBar bar) {}
-            public void onProgressChanged(android.widget.SeekBar bar,int progress,boolean user) {label.setText("Sensibilidad: "+((progress+10)/10f)+"×");}
-        });
-        TextView help=new TextView(this);help.setText("Sostén el celular en tu posición de juego al aplicar. La inclinación activa izquierda/derecha; los pedales siguen siendo táctiles.");form.addView(help);
-        new AlertDialog.Builder(this).setTitle("Conducción por inclinación").setView(form)
-                .setPositiveButton("Aplicar y calibrar",(dialog,which)->{
-                    tiltEnabled=enabled.isChecked();tiltInvert=invert.isChecked();tiltSensitivity=(sensitivity.getProgress()+10)/10f;
-                    options.edit().putBoolean("tilt.enabled",tiltEnabled).putBoolean("tilt.invert",tiltInvert).putFloat("tilt.sensitivity",tiltSensitivity).apply();
-                    updateTiltSensor();
-                }).setNegativeButton("Cancelar",null).show();
     }
     private android.hardware.input.InputManager inputManager;
     private final android.hardware.input.InputManager.InputDeviceListener gamepadListener=new android.hardware.input.InputManager.InputDeviceListener() {
@@ -134,17 +141,22 @@ public final class GameActivity extends NativeActivity {
         @Override public void run() {
             if(!foreground||touchControls==null)return;
             touchControls.setGameMode(nativeDrivingControls());
+            nativeHudTargets(hudTargets);touchControls.setHudTargets(hudTargets);   // minimap, engage icon and SMS envelope, from the game
+            // The game's text field closed (name confirmed, screen left): put the keyboard away too.
+            boolean field=nativeTextFieldActive();
+            if(textFieldActive&&!field)hideTyping();
+            textFieldActive=field;
             // Playing on with the pad after a touch revealed the controls hides them again.
             if(nativeGamepadUsed())touchControls.gamepadUsed();
-            if("server.dll".equals(nativeTakeNotice()))showNotice("Carrera LAN","Tu server.dll no es la versión con la que se preparó esta app, así que este teléfono no puede crear una carrera LAN. Sí puedes unirte a una que cree otro jugador. Para crearla, copia en la carpeta nfsu2 el server.dll de la misma instalación de PC de donde sacaste el ejecutable del juego.");
+            if("server.dll".equals(nativeTakeNotice()))showNotice(getString(R.string.lan_title),getString(R.string.lan_server_dll));
             touchControls.postDelayed(this,250);
         }
     };
     private void showNotice(String title,String text){
-        new android.app.AlertDialog.Builder(this,android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(title).setMessage(text).setPositiveButton("Aceptar",null).show();
+        menu.ask(title+"\n\n"+text,new String[]{getString(R.string.ok)},0,null);
     }
     private static native void nativeTypeText(String value, boolean replace);
+    private static native void nativeTypeChars(int[] codes);
     private static native void nativePointer(float x, float y, int phase);
     private static native void nativeLanguage(String language);
     private static native void nativeResolution(int width, int height);
@@ -154,53 +166,179 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeGamepadConnected(boolean connected);
     private static native void nativeGamepadDevices(int[] ids);
     private static native void nativeMinimapTop(boolean top);
+    private static native void nativeHudTargets(float[] out);
+    private final float[] hudTargets=new float[21];
     private static native void nativeBackBuffers(int count);
     private static native void nativeCpuTextures(boolean enabled);
     private static native void nativeGpuDriver(String hooks, String temp, String directory, String library);
-    private void showFrameLimitOptions() {
-        GameOptions.Option option=GameOptions.find(GameOptions.FPS);
-        String saved=GameOptions.get(this,GameOptions.FPS);int selected=0;
-        for(int i=0;i<option.values.length;i++)if(option.values[i].equals(saved))selected=i;
-        new AlertDialog.Builder(this).setTitle(option.title)
-                .setSingleChoiceItems(option.labels,selected,(dialog,which)->{
-                    GameOptions.set(this,GameOptions.FPS,option.values[which]);
-                    nativeFrameLimit(Integer.parseInt(option.values[which]));dialog.dismiss();
-                }).setNegativeButton("Cancelar",null).show();
+    private GameMenu menu;
+    // FPS and temperatures in the top left corner, switched in the options (off by default).
+    private TelemetryView telemetry;
+    private static native int nativePresentedFrames();
+    private static native int nativeFrameIntervals(int[] out);
+    private final Runnable telemetrySample = new Runnable() {
+        @Override public void run() {
+            if(telemetry==null||telemetry.getVisibility()!=android.view.View.VISIBLE||!foreground)return;
+            telemetry.sample(nativePresentedFrames(),GameActivity::nativeFrameIntervals);
+            telemetry.setAlpha(touchControls!=null&&touchControls.isEditing()?0:1);   // the editor's toolbar sits there
+            telemetry.postDelayed(this,250);
+        }
+    };
+    /** Telemetry detail: TelemetryView.OFF, FPS, TEMPERATURES or FULL (with the frame-time graph). The
+     *  first build had an on/off switch, which showed FPS and temperatures. */
+    private int telemetryLevel(){
+        android.content.SharedPreferences options=getSharedPreferences("touch_layouts_v1",MODE_PRIVATE);
+        if(options.contains("telemetry.level"))return Math.max(0,Math.min(TelemetryView.FULL,options.getInt("telemetry.level",0)));
+        return options.getBoolean("telemetry",false)?TelemetryView.TEMPERATURES:TelemetryView.OFF;
+    }
+    private boolean telemetryStacked(){return getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).getBoolean("telemetry.stacked",true);}
+    private void setTelemetryStacked(boolean stacked){
+        getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putBoolean("telemetry.stacked",stacked).apply();
+        telemetry.setStacked(stacked);
+    }
+    private int telemetryCorner(){return Math.max(0,Math.min(3,getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).getInt("telemetry.corner",TelemetryView.TOP_LEFT)));}
+    private void setTelemetryCorner(int corner){
+        getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putInt("telemetry.corner",corner).apply();
+        telemetry.setCorner(corner);
+    }
+    private void showTelemetry(int level){
+        getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putInt("telemetry.level",level).remove("telemetry").apply();
+        telemetry.setLevel(level);
+        telemetry.setVisibility(level!=TelemetryView.OFF?android.view.View.VISIBLE:android.view.View.GONE);
+        telemetry.removeCallbacks(telemetrySample);
+        if(level!=TelemetryView.OFF&&foreground)telemetry.post(telemetrySample);
+    }
+    private static int indexOf(String[] values,String value){for(int i=0;i<values.length;i++)if(values[i].equals(value))return i;return 0;}
+    private void saveTilt(){
+        getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putBoolean("tilt.enabled",tiltEnabled)
+                .putBoolean("tilt.invert",tiltInvert).putFloat("tilt.sensitivity",tiltSensitivity).apply();
+    }
+    /**
+     * The controls' options, in the game's menu style. Every change applies at once, like the game's own
+     * option screens; closing recalibrates tilt, so the phone is held as for playing when Back is pressed.
+     */
+    private void openOptions(){
+        String[] styles={"classic","xbox","playstation"};
+        String[] styleNames={getString(R.string.style_classic_short),"Xbox","PlayStation"};
+        GameOptions.Option fps=GameOptions.find(GameOptions.FPS);
+        GameMenu.Screen screen=new GameMenu.Screen(getString(R.string.options_title));
+        if(!touchControls.isEditing())
+            screen.add(getString(R.string.edit_layout)).activate=()->{menu.close();touchControls.startEditing();};
+        GameMenu.Item style=screen.add(getString(R.string.style_title));
+        style.value=()->styleNames[indexOf(styles,touchControls.style())];
+        style.left=()->touchControls.setStyle(styles[(indexOf(styles,touchControls.style())+2)%3]);
+        style.right=()->touchControls.setStyle(styles[(indexOf(styles,touchControls.style())+1)%3]);
+        if(tiltSensor!=null){
+            GameMenu.Item tilt=screen.add(getString(R.string.option_tilt));
+            tilt.value=()->getString(tiltEnabled?R.string.yes:R.string.no);
+            tilt.left=tilt.right=()->{tiltEnabled=!tiltEnabled;saveTilt();updateTiltSensor();};
+            GameMenu.Item sensitivity=screen.add(getString(R.string.tilt_sensitivity_row));
+            sensitivity.amount=()->(tiltSensitivity-1)/3f;   // 1x to 4x
+            sensitivity.visible=()->tiltEnabled;
+            sensitivity.setAmount=v->{tiltSensitivity=Math.round((1+3*Math.max(0,Math.min(1,v)))*10)/10f;saveTilt();};
+            GameMenu.Item invert=screen.add(getString(R.string.tilt_invert));
+            invert.value=()->getString(tiltInvert?R.string.yes:R.string.no);
+            invert.left=invert.right=()->{tiltInvert=!tiltInvert;saveTilt();};
+        }
+        GameMenu.Item visibility=screen.add(getString(R.string.controls_opacity));
+        visibility.amount=()->(touchControls.opacity()-.2f)/.8f;
+        visibility.setAmount=v->touchControls.setOpacity(.2f+.8f*Math.max(0,Math.min(1,v)));
+        GameMenu.Item frames=screen.add(getString(R.string.option_fps));
+        frames.value=()->{String v=GameOptions.get(this,GameOptions.FPS);return v.equals("0")?getString(R.string.fps_unlimited):v+" FPS";};
+        Runnable[] step=new Runnable[2];
+        for(int d=0;d<2;d++){int by=d==0?fps.values.length-1:1;step[d]=()->{
+            String value=fps.values[(indexOf(fps.values,GameOptions.get(this,GameOptions.FPS))+by)%fps.values.length];
+            GameOptions.set(this,GameOptions.FPS,value);nativeFrameLimit(Integer.parseInt(value));};}
+        frames.left=step[0];frames.right=step[1];
+        GameMenu.Item stats=screen.add(getString(R.string.telemetry));
+        int[] levelNames={R.string.telemetry_off,R.string.telemetry_fps,R.string.telemetry_temperatures,R.string.telemetry_full};
+        stats.value=()->getString(levelNames[telemetryLevel()]);
+        stats.left=()->showTelemetry((telemetryLevel()+3)%4);
+        stats.right=()->showTelemetry((telemetryLevel()+1)%4);
+        int[] cornerNames={R.string.corner_top_left,R.string.corner_top_right,R.string.corner_bottom_left,R.string.corner_bottom_right};
+        GameMenu.Item arrangement=screen.add(getString(R.string.telemetry_layout));
+        arrangement.visible=()->telemetryLevel()!=TelemetryView.OFF;
+        arrangement.value=()->getString(telemetryStacked()?R.string.telemetry_stacked:R.string.telemetry_line);
+        arrangement.left=arrangement.right=()->setTelemetryStacked(!telemetryStacked());
+        GameMenu.Item corner=screen.add(getString(R.string.telemetry_corner));
+        corner.visible=()->telemetryLevel()!=TelemetryView.OFF;
+        corner.value=()->getString(cornerNames[telemetryCorner()]);
+        corner.left=()->setTelemetryCorner((telemetryCorner()+3)%4);
+        corner.right=()->setTelemetryCorner((telemetryCorner()+1)%4);
+        screen.add(getString(R.string.option_save_layout)).activate=this::promptLayoutName;
+        screen.add(getString(R.string.option_load_layout)).activate=this::showLayouts;
+        // Leaving the game from here (the system gesture is the only other way); the activity's end kills its process.
+        screen.add(getString(R.string.exit_game)).activate=()->menu.ask(getString(R.string.ask_exit_game),
+                new String[]{getString(R.string.exit),getString(R.string.cancel)},1,b->{if(b==0){menu.close();finish();}});
+        screen.buttons=new String[]{getString(R.string.back)};
+        screen.pressed=b->menu.close();
+        menu.open(screen,this::updateTiltSensor);
+    }
+    private void promptLayoutName(){
+        GameMenu.prompt(this,getString(touchControls.isRacing()?R.string.layout_save_driving:R.string.layout_save_menu),
+                getString(R.string.layout_name_hint),24,new String[]{getString(R.string.save),getString(R.string.cancel)},(button,name)->{
+                    if(button!=0)return;
+                    if(name.isEmpty()){menu.ask(getString(R.string.layout_type_name),new String[]{getString(R.string.ok)},0,null);return;}
+                    boolean saved=touchControls.saveNamedLayout(name);
+                    menu.ask(saved?getString(R.string.layout_saved,name):getString(R.string.layout_save_failed),new String[]{getString(R.string.ok)},0,null);
+                });
+    }
+    private void showLayouts(){
+        java.util.ArrayList<String> names=touchControls.layoutNames();
+        if(names.isEmpty()){menu.ask(getString(R.string.layout_none_saved),new String[]{getString(R.string.ok)},0,null);return;}
+        GameMenu.Screen list=new GameMenu.Screen(getString(R.string.layout_load_title));
+        for(String name:names)list.add(name).activate=()->{
+            if(touchControls.loadNamedLayout(name))openOptions();
+            else menu.ask(getString(R.string.layout_load_failed),new String[]{getString(R.string.ok)},0,null);
+        };
+        list.buttons=new String[]{getString(R.string.back)};
+        list.pressed=b->openOptions();
+        menu.open(list,this::updateTiltSensor);
     }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private DirectTyping typing;
+    private boolean swallowTap;
+    /** Keyboard button: the system keyboard slides up and types straight into the game's text field;
+     *  pressing it again (or Enter/Done on the keyboard) puts the keyboard away. */
     private void showTextInput() {
-        EditText name = new EditText(this);
-        name.setSingleLine(true);
-        name.setHint("Nombre, correo o contraseña");
-        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(40)});
-        name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD |
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        name.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        CheckBox replace = new CheckBox(this);
-        replace.setText("Reemplazar el nombre actual");replace.setChecked(true);
-        LinearLayout form = new LinearLayout(this);form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(20), 0, dp(20), 0);form.addView(name);form.addView(replace);
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Escribir en el juego")
-                .setView(form)
-                .setNegativeButton("Cancelar", null)
-                .setPositiveButton("Escribir", null)
-                .create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
-            String value = name.getText().toString();
-            if (value.isEmpty() || !value.matches("[A-Za-z0-9 .,=/;_+?:!@#$%&*()-]{1,40}")) {
-                name.setError("Hasta 40 caracteres: letras sin tildes, números y . , - _ @ + ! # $ % & * ( ) = ? / ; :");
-                return;
-            }
-            nativeTypeText(value, replace.isChecked());
-            dialog.dismiss();
-        }));
-        dialog.show();
-        name.requestFocus();
-        dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        android.view.inputmethod.InputMethodManager ime=
+                (android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+        if(typing==null){
+            typing=new DirectTyping(this,new DirectTyping.Sink(){
+                @Override public void characters(int[] codes){nativeTypeChars(codes);}
+                @Override public void enter(){
+                    nativeKey(0x1c,true);typing.postDelayed(()->nativeKey(0x1c,false),80);hideTyping();
+                }
+            });
+            addContentView(typing,new ViewGroup.LayoutParams(1,1));
+        }
+        if(typing.hasFocus()){hideTyping();return;}
+        showTyping();
+    }
+    private void showTyping(){
+        if(typing==null){showTextInput();return;}
+        android.view.inputmethod.InputMethodManager ime=
+                (android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+        boolean focused=typing.requestFocus();
+        typing.post(()->{
+            // The touch landed on the controls popup, not this window, so ask firmly: the IME otherwise
+            // treats an implicit request without a touch on the target as optional.
+            boolean shown=ime.showSoftInput(typing,android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+            if(Build.VERSION.SDK_INT>=30){android.view.WindowInsetsController insets=getWindow().getInsetsController();
+                if(insets!=null)insets.show(android.view.WindowInsets.Type.ime());}
+            android.util.Log.i("NFSU2","Typing: keyboard requested, focus="+focused+" shown="+shown);
+        });
+    }
+    private void hideTyping(){
+        if(typing==null)return;
+        ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE))
+                .hideSoftInputFromWindow(typing.getWindowToken(),0);
+        typing.clearFocus();
     }
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        // NativeActivity asks for adjustResize; the keyboard must slide over the game, not shrink it.
+        getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         inputManager=(android.hardware.input.InputManager)getSystemService(INPUT_SERVICE);
         tiltSensors=(android.hardware.SensorManager)getSystemService(SENSOR_SERVICE);
         tiltSensor=tiltSensors==null?null:tiltSensors.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER);
@@ -238,39 +376,49 @@ public final class GameActivity extends NativeActivity {
         status.setBackgroundColor(0xb0000000);
         status.setTextSize(18);
         status.setPadding(24, 16, 24, 16);
-        status.setText("NFSU2 Android Evolved\nComprobando memoria interna/nfsu2…");
+        status.setText(R.string.status_checking);
         // NativeActivity gives its main window surface to Vulkan; use a separate
         // non-interactive popup surface for the diagnostic text.
         statusWindow = new PopupWindow(status, ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, false);
         statusWindow.setTouchable(false);
-        touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::showTiltOptions,this::showFrameLimitOptions);
-        touchControls.setPointer(GameActivity::nativePointer);
-        controlsWindow = new PopupWindow(touchControls, ViewGroup.LayoutParams.MATCH_PARENT,
+        touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::openOptions);
+        menu = new GameMenu(this);
+        telemetry = new TelemetryView(this);
+        // Tapping the game's text field slides the system keyboard up to type straight into it.
+        // The game treats a click on its text field as confirming it, so that tap is kept from the game:
+        // the whole gesture (down, moves, up) only brings the keyboard up. Once the keyboard is out,
+        // taps reach the game again (its buttons, or a click to confirm).
+        touchControls.setPointer((x,y,phase)->{
+            if(phase==0)swallowTap=nativeTextFieldActive()&&(typing==null||!typing.hasFocus());
+            if(swallowTap){if(phase==0)showTyping();return;}
+            nativePointer(x,y,phase);
+        });
+        // The menus share the controls' window: drawn over them, and invisible to touches while closed.
+        android.widget.FrameLayout overlay = new android.widget.FrameLayout(this);
+        overlay.addView(touchControls, new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        overlay.addView(telemetry, new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        overlay.addView(menu, new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        telemetry.setLevel(telemetryLevel());telemetry.setCorner(telemetryCorner());telemetry.setStacked(telemetryStacked());
+        telemetry.setVisibility(telemetryLevel()!=TelemetryView.OFF?android.view.View.VISIBLE:android.view.View.GONE);
+        controlsWindow = new PopupWindow(overlay, ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT, false);
         controlsWindow.setClippingEnabled(false);
+        // A non-focusable popup is stacked above the soft keyboard and would take its taps (they reached the
+        // game as mouse clicks, confirming the text field); keep it below the keyboard and never resized by it.
+        controlsWindow.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
+        controlsWindow.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
     }
     public void setStatus(String message) {
-        runOnUiThread(() -> {
-            if (statusHideTask != null) status.removeCallbacks(statusHideTask);
-            if (message.contains("Ejecutando entrada CRT")) {
-                status.setText("NFSU2 Android Evolved\n" + message);
-                statusHideTask = () -> {statusHidden=true;if(statusWindow.isShowing())statusWindow.dismiss();};
-                status.postDelayed(statusHideTask, 8000);
-            } else {
-                statusHidden=false;
-                status.setText("NFSU2 Android Evolved\n" + message);
-                if (!statusWindow.isShowing() && hasWindowFocus())
-                    statusWindow.showAtLocation(getWindow().getDecorView(), Gravity.TOP | Gravity.START, 0, 0);
-            }
-        });
+        android.util.Log.i("NFSU2", "Status: " + message);
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if(!focused) {
             if(touchControls!=null)touchControls.releaseAll();
             setTiltKeys(false,false);
-            if(controlsWindow!=null)controlsWindow.dismiss();
+            // A name prompt holds the focus over the menu: the controls' window (with the menu) stays.
+            if(controlsWindow!=null&&!GameMenu.promptOpen)controlsWindow.dismiss();
         }
         if(focused){
             if(Build.VERSION.SDK_INT>=30){
@@ -299,14 +447,9 @@ public final class GameActivity extends NativeActivity {
         }
         if (hold) lanBroadcasts.acquire(); else lanBroadcasts.release();
     }
-    // After 3 minutes in the game (time in the foreground), once per launch:
-    // the official developer channel.
-    private long creditLeftMs=180000,creditSinceMs;
-    private final Runnable creditToast=()->{creditLeftMs=0;Toast.makeText(this,"yt: daniel54bhp",Toast.LENGTH_LONG).show();};
-    private final android.os.Handler creditHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     @Override protected void onPause() {
         foreground=false;
-        if(creditLeftMs>0){creditHandler.removeCallbacks(creditToast);creditLeftMs=Math.max(1,creditLeftMs-(android.os.SystemClock.uptimeMillis()-creditSinceMs));}
+        powerHandler.removeCallbacks(powerSample);
         holdLanBroadcasts(false);
         updateTiltSensor();
         if(inputManager!=null)inputManager.unregisterInputDeviceListener(gamepadListener);
@@ -318,18 +461,19 @@ public final class GameActivity extends NativeActivity {
     @Override protected void onResume() {
         super.onResume();
         foreground=true;
-        if(creditLeftMs>0){creditSinceMs=android.os.SystemClock.uptimeMillis();creditHandler.postDelayed(creditToast,creditLeftMs);}
+        if(powerLogEnabled()){powerHandler.removeCallbacks(powerSample);powerHandler.post(powerSample);}
         holdLanBroadcasts(true);
         updateTiltSensor();
         if(inputManager!=null){inputManager.registerInputDeviceListener(gamepadListener,null);updateGamepads();}
         if(touchControls!=null) {touchControls.removeCallbacks(updateControlMode);touchControls.post(updateControlMode);}
+        if(telemetry!=null){telemetry.removeCallbacks(telemetrySample);telemetry.post(telemetrySample);}
         boolean allowed = Build.VERSION.SDK_INT >= 30
                 ? Environment.isExternalStorageManager()
                 : checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
                     && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
         if (!allowed && !requested) {
             requested = true;
-            Toast.makeText(this, "Permite acceso a archivos para leer la carpeta nfsu2 de la memoria interna", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, R.string.storage_access, Toast.LENGTH_LONG).show();
             if (Build.VERSION.SDK_INT >= 30) {
                 startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                         Uri.parse("package:" + getPackageName())));
