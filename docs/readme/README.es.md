@@ -61,11 +61,6 @@ versión más nueva de sí mismo.
 
 ### Controles táctiles
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Pedales de acelerador y freno: desliza más allá del borde superior del acelerador para usar el nitro; mientras se consume, el pedal muestra una llama.
 * Una palanca de cambios que aparece con la caja manual y en las carreras de drag: la mitad superior sube de marcha, la inferior baja.
 * Toques en el propio HUD del juego: el minimapa abre el mapa del mundo, el icono de entrar te lleva al lugar y el sobre abre los mensajes.

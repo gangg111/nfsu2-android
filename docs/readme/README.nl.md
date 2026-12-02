@@ -61,11 +61,6 @@ nieuwere versie van hemzelf is.
 
 ### Touchbediening
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Gas- en rempedaal: schuif voorbij de bovenkant van het gaspedaal voor nitro, met een vlam op het pedaal zolang die brandt.
 * Een versnellingspook die verschijnt met de handbak en in dragraces: de bovenste helft schakelt op, de onderste helft terug.
 * Tikken op de eigen HUD van het spel: de minimap opent de wereldkaart, het instapicoon brengt je naar binnen, de envelop opent berichten.

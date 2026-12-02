@@ -61,11 +61,6 @@ av den själv.
 
 ### Pekkontroller
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Gas- och bromspedal: dra förbi gaspedalens överkant för nitro, med en låga på pedalen medan den brinner.
 * En växelspak som dyker upp med manuell växellåda och i dragrace: övre halvan växlar upp, nedre halvan ner.
 * Tryck på spelets egen HUD: minikartan öppnar världskartan, ikonen för att gå in tar dig in på platsen, kuvertet öppnar meddelanden.

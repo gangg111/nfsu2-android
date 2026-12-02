@@ -61,11 +61,6 @@ af den selv.
 
 ### Touchstyring
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Speeder og bremse: glid forbi toppen af speederen for nitro, med en flamme på pedalen, mens den brænder.
 * En gearstang, der dukker op med manuelt gear og i dragløb: den øverste halvdel skifter op, den nederste ned.
 * Tryk på spillets egen HUD: minikortet åbner verdenskortet, indgangsikonet fører dig ind på stedet, kuverten åbner beskeder.

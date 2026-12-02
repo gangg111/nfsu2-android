@@ -61,11 +61,6 @@ neuere Version von ihm selbst gibt.
 
 ### Touch-Steuerung
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Gas- und Bremspedal: Wische über die Oberkante des Gaspedals hinaus für Nitro; solange es brennt, zeigt das Pedal eine Flamme.
 * Ein Schalthebel, der bei Handschaltung und in Drag-Rennen erscheint: Die obere Hälfte schaltet hoch, die untere runter.
 * Tippen auf das HUD des Spiels selbst: Die Minikarte öffnet die Weltkarte, das Betreten-Symbol führt in den Ort, der Umschlag öffnet die Nachrichten.

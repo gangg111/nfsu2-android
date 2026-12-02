@@ -61,11 +61,6 @@ una sua versione più recente.
 
 ### Controlli touch
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Pedali di gas e freno: scorri oltre la parte alta del pedale del gas per il nitro, con una fiamma sul pedale finché brucia.
 * Una leva del cambio che compare con il cambio manuale e nelle gare di accelerazione: la metà superiore scala in su, quella inferiore in giù.
 * Tocchi sull'HUD del gioco: la minimappa apre la mappa del mondo, l'icona di ingresso ti fa entrare nel luogo, la busta apre i messaggi.

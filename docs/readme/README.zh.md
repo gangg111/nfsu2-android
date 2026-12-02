@@ -58,11 +58,6 @@ Direct3D 9 則透過 DXVK 轉譯為 Vulkan。不用模擬器，也不用 JIT。
 
 ### 觸控操作
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * 油門和煞車踏板：手指滑過油門踏板頂端就會噴氮氣，噴射期間踏板上會出現火焰。
 * 換檔桿：使用手排變速箱以及在直線加速賽中會出現，上半部升檔，下半部降檔。
 * 直接點選遊戲本身的 HUD：小地圖開啟世界地圖，進入圖示進入該地點，信封開啟訊息。

@@ -61,11 +61,6 @@ jego nowsza wersja.
 
 ### Sterowanie dotykowe
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Pedały gazu i hamulca: przesuń palec ponad górną krawędź gazu, żeby odpalić nitro; dopóki się pali, na pedale widać płomień.
 * Lewarek zmiany biegów, który pojawia się przy ręcznej skrzyni i w wyścigach drag: górna połowa zmienia bieg w górę, dolna w dół.
 * Stuknięcia w HUD samej gry: minimapa otwiera mapę świata, ikona wejścia wprowadza do miejsca, koperta otwiera wiadomości.

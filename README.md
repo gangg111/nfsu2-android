@@ -61,11 +61,6 @@ itself on start.
 
 ### Touch controls
 
-<p align="center">
-<img src="docs/images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="docs/images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Gas and brake pedals: slide past the top of the gas pedal for nitrous, with a flame on the pedal while it burns.
 * A gear shifter that appears with the manual transmission and in drag races: the upper half shifts up, the lower half down.
 * Taps on the game's own HUD: the minimap opens the world map, the engage icon enters the place, the envelope opens messages.

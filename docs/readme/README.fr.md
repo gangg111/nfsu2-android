@@ -61,11 +61,6 @@ existe une version plus récente de lui-même.
 
 ### Commandes tactiles
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * Pédales d'accélérateur et de frein : glissez au-delà du haut de l'accélérateur pour le nitro, avec une flamme sur la pédale tant qu'il brûle.
 * Un levier de vitesses qui apparaît avec la boîte manuelle et dans les courses de drag : la moitié haute monte un rapport, la moitié basse le descend.
 * Des appuis sur le HUD du jeu lui-même : la minicarte ouvre la carte du monde, l'icône d'entrée fait entrer dans le lieu, l'enveloppe ouvre les messages.

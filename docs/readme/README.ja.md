@@ -61,11 +61,6 @@ Direct3D 9 は DXVK で Vulkan に変換されます。エミュレーターも 
 
 ### タッチ操作
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * アクセルとブレーキのペダル: アクセルペダルの上端より先へ指を滑らせるとニトロ。噴射中はペダルに炎が出ます。
 * マニュアルトランスミッションのときとドラッグレースで出るシフトレバー: 上半分でシフトアップ、下半分でシフトダウン。
 * ゲーム本来の HUD をタップして操作: ミニマップでワールドマップ、エンゲージアイコンでその場所に入り、封筒でメッセージを開きます。

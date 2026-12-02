@@ -61,11 +61,6 @@ Direct3D 9는 DXVK를 통해 Vulkan으로 변환됩니다. 에뮬레이터도 JI
 
 ### 터치 조작
 
-<p align="center">
-<img src="../images/android_race_gameplay.png" alt="Racing with the touch overlay" width="420"/>
-<img src="../images/android_controls_editor.png" alt="Layout editor" width="420"/>
-</p>
-
 * 가속 페달과 브레이크 페달: 가속 페달 위쪽 끝을 넘어 밀어 올리면 니트로가 나가고, 분사되는 동안 페달에 불꽃이 표시됩니다.
 * 수동 변속기를 쓸 때와 드래그 레이스에서 나타나는 기어 레버: 위쪽 절반은 시프트 업, 아래쪽 절반은 시프트 다운.
 * 게임 자체 HUD를 탭해서 조작: 미니맵은 월드 맵을 열고, 진입 아이콘은 그 장소로 들어가고, 봉투는 메시지를 엽니다.
