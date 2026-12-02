@@ -3,12 +3,15 @@
 // Barlow Condensed (SIL Open Font License 1.1, see OFL.txt), loaded from memory by the window.
 101 RCDATA "BarlowCondensed-SemiBoldItalic.ttf"
 102 RCDATA "BarlowCondensed-BoldItalic.ttf"
+// The rim: the program's icon, and drawn before the "Builder" title.
+1 ICON "builder.ico"
+103 RCDATA "rim.png"
 
 1 RT_MANIFEST "builder.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 1,0,1,0
+ PRODUCTVERSION 1,0,1,0
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
 BEGIN
@@ -18,8 +21,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "NFSU2 Android Builder"
       VALUE "ProductName", "NFSU2 Android Builder"
-      VALUE "FileVersion", "1.0.0"
-      VALUE "ProductVersion", "1.0.0"
+      VALUE "FileVersion", "1.0.1"
+      VALUE "ProductVersion", "1.0.1"
       VALUE "LegalCopyright", "MIT License"
     END
   END

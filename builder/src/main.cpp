@@ -424,14 +424,41 @@ private:
     }
 
     // "Builder" with its version beside it, smaller, on the same baseline area.
+    // The rim (resource 103, the program's icon) as a bitmap of the current target: a target recreated
+    // after a lost device or the --render bitmap gets its own copy.
+    ComPtr<ID2D1Bitmap> rim; ID2D1RenderTarget* rimOwner = nullptr;
+    ID2D1Bitmap* rimBitmap() {
+        if (rim && rimOwner == target.Get()) return rim.Get();
+        rim.Reset(); rimOwner = target.Get();
+        HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(103), RT_RCDATA);
+        if (!resource) return nullptr;
+        auto* bytes = static_cast<BYTE*>(LockResource(LoadResource(nullptr, resource)));
+        ComPtr<IWICImagingFactory> wic; ComPtr<IWICStream> stream; ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame; ComPtr<IWICFormatConverter> converter;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) ||
+            FAILED(wic->CreateStream(&stream)) || FAILED(stream->InitializeFromMemory(bytes, SizeofResource(nullptr, resource))) ||
+            FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) ||
+            FAILED(decoder->GetFrame(0, &frame)) || FAILED(wic->CreateFormatConverter(&converter)) ||
+            FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeMedianCut)))
+            return nullptr;
+        target->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &rim);
+        return rim.Get();
+    }
+
     void frame() {
         fill({70, 205, 1925, 1490}, 18, kFrame);
+        // The rim before the title, as tall as the title bar's text.
+        float left = 100;
+        if (auto* bitmap = rimBitmap()) {
+            target->DrawBitmap(bitmap, D2D1::RectF(96, 214, 196, 314), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            left = 218;
+        }
         const std::wstring title = L"Builder";
-        text(title, {100, 205, 1500, 320}, 78, kLime, DWRITE_TEXT_ALIGNMENT_LEADING);
+        text(title, {left, 205, 1500, 320}, 78, kLime, DWRITE_TEXT_ALIGNMENT_LEADING);
         ComPtr<IDWriteTextLayout> layout; DWRITE_TEXT_METRICS metrics{};
         auto f = format(78, false, DWRITE_TEXT_ALIGNMENT_LEADING);
         if (SUCCEEDED(write->CreateTextLayout(title.c_str(), (UINT32)title.size(), f.Get(), 1400, 115, &layout))) layout->GetMetrics(&metrics);
-        float x = 100 + metrics.widthIncludingTrailingWhitespace + 28;
+        float x = left + metrics.widthIncludingTrailingWhitespace + 28;
         text(L"v" BUILDER_VERSION, {x, 222, x + 400, 320}, 50, kWhite, DWRITE_TEXT_ALIGNMENT_LEADING);
         std::wstring newer = newerVersion();
         if (!newer.empty()) text(withValue(T(S::NewVersion), newer), {x + 230, 222, kTitle.r + 380, 320}, 50, kLime, DWRITE_TEXT_ALIGNMENT_LEADING);
