@@ -26,11 +26,6 @@ táctil rehecho y un programa para Windows que convierte la carpeta de tu juego 
 
 Aquí no se incluye ningún archivo del juego y tampoco se descarga ninguno. Necesitas tu propia copia del juego.
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### Builder
 
 El builder es un único programa para Windows. Descarga las herramientas que necesita (Android SDK, JDK, Git),

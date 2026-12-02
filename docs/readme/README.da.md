@@ -26,11 +26,6 @@ og en builder til Windows, der laver din spilmappe om til en APK, du kan install
 
 Der er ingen spilfiler nogen steder her, og der bliver heller ikke hentet nogen. Du skal have dit eget eksemplar af spillet.
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### Builderen
 
 Builderen er ét enkelt Windows-program. Den henter de værktøjer, den har brug for (Android SDK, JDK, Git),

@@ -26,11 +26,6 @@ e un builder per Windows che trasforma la cartella del gioco in un APK installab
 
 Qui non c'è alcun file del gioco e nessuno viene scaricato. Ti serve una tua copia del gioco.
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### Builder
 
 Il builder è un unico programma per Windows. Scarica gli strumenti necessari (Android SDK, JDK, Git),

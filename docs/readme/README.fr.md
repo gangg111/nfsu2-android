@@ -26,11 +26,6 @@ retravaillées et un programme Windows qui transforme votre dossier de jeu en AP
 
 Aucun fichier du jeu n'est inclus ici, et aucun n'est téléchargé. Il vous faut votre propre copie du jeu.
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### Builder
 
 Le builder est un programme Windows unique. Il télécharge les outils nécessaires (Android SDK, JDK, Git),

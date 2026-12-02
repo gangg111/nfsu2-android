@@ -26,11 +26,6 @@ och en byggare för Windows som gör om din spelmapp till en installerbar APK.
 
 Här finns inga spelfiler någonstans, och inga laddas ner. Du behöver ett eget exemplar av spelet.
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### Byggaren
 
 Byggaren är ett enda Windows-program. Den laddar ner verktygen den behöver (Android SDK, JDK, Git),

@@ -26,11 +26,6 @@ en een Windows-builder die je spelmap omzet in een installeerbare APK.
 
 Er staan hier nergens spelbestanden en er worden er ook geen gedownload. Je hebt je eigen exemplaar van het spel nodig.
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### Builder
 
 De builder is één Windows-programma. Hij downloadt de tools die hij nodig heeft (Android SDK, JDK, Git),

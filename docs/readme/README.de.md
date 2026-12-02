@@ -26,11 +26,6 @@ Touch-Steuerung und ein Windows-Programm, das deinen Spielordner in ein installi
 
 Hier sind keinerlei Spieldateien enthalten, und es werden auch keine heruntergeladen. Du brauchst deine eigene Kopie des Spiels.
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### Builder
 
 Der Builder ist ein einzelnes Windows-Programm. Er lädt die benötigten Werkzeuge herunter (Android SDK, JDK, Git),

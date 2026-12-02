@@ -26,11 +26,6 @@
 
 ที่นี่ไม่มีไฟล์เกมรวมอยู่เลย และไม่มีการดาวน์โหลดไฟล์เกมใดๆ คุณต้องมีเกมเป็นของตัวเอง
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### โปรแกรมสร้าง
 
 โปรแกรมสร้างเป็นโปรแกรม Windows ตัวเดียว มันจะดาวน์โหลดเครื่องมือที่จำเป็น (Android SDK, JDK, Git)

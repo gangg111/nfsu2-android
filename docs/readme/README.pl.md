@@ -26,11 +26,6 @@ nakładkę dotykową oraz program dla Windows, który zamienia Twój folder z gr
 
 Nigdzie tutaj nie ma plików gry i żadne nie są pobierane. Potrzebujesz własnej kopii gry.
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### Builder
 
 Builder to jeden program dla Windows. Pobiera potrzebne narzędzia (Android SDK, JDK, Git),

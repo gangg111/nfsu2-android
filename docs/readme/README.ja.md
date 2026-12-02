@@ -26,11 +26,6 @@ Direct3D 9 は DXVK で Vulkan に変換されます。エミュレーターも 
 
 ここにはゲームファイルは一切含まれておらず、ダウンロードもされません。ゲーム本体はご自分で用意してください。
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### ビルダー
 
 ビルダーは Windows 用のプログラム 1 本だけです。必要なツール（Android SDK、JDK、Git）をダウンロードし、

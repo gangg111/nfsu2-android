@@ -26,11 +26,6 @@ Direct3D 9 則透過 DXVK 轉譯為 Vulkan。不用模擬器，也不用 JIT。
 
 這裡沒有附帶任何遊戲檔案，也不會下載任何遊戲檔案。你需要自己擁有這款遊戲。
 
-<p align="center">
-<img src="../images/android_race_action.png" alt="Night race on Android" width="420"/>
-<img src="../images/android_garage_tuning.png" alt="Garage" width="420"/>
-</p>
-
 ### 建置工具
 
 建置工具是單一的 Windows 程式。它會下載所需的工具（Android SDK、JDK、Git），
