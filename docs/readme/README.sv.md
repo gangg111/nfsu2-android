@@ -37,7 +37,7 @@ Byggaren är ett enda Windows-program. Den laddar ner verktygen den behöver (An
 översätter din `SPEED2.EXE`, kompilerar porten och signerar APK:n med en egen nyckel.
 
 <p align="center">
-<img src="../images/builder.png" alt="NFSU2 Android Builder" width="560"/>
+<img src="../images/builder-ui.png" alt="NFSU2 Android Builder" width="560"/>
 </p>
 
 1. Ladda ner `NFSU2-Android-Builder.exe` från [Releases](https://github.com/gangg111/nfsu2-android/releases) (taggar `builder-vX.Y.Z`).

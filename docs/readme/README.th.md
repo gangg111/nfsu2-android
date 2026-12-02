@@ -37,7 +37,7 @@
 แปลง `SPEED2.EXE` ของคุณ คอมไพล์พอร์ต แล้วลงนาม APK ด้วยคีย์ของคุณเอง
 
 <p align="center">
-<img src="../images/builder.png" alt="NFSU2 Android Builder" width="560"/>
+<img src="../images/builder-ui.png" alt="NFSU2 Android Builder" width="560"/>
 </p>
 
 1. ดาวน์โหลด `NFSU2-Android-Builder.exe` จาก [Releases](https://github.com/gangg111/nfsu2-android/releases) (แท็ก `builder-vX.Y.Z`)

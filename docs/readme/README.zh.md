@@ -37,7 +37,7 @@ Direct3D 9 則透過 DXVK 轉譯為 Vulkan。不用模擬器，也不用 JIT。
 轉譯你的 `SPEED2.EXE`，編譯移植版，再用你自己的金鑰簽署 APK。
 
 <p align="center">
-<img src="../images/builder.png" alt="NFSU2 Android Builder" width="560"/>
+<img src="../images/builder-ui.png" alt="NFSU2 Android Builder" width="560"/>
 </p>
 
 1. 從 [Releases](https://github.com/gangg111/nfsu2-android/releases)（標籤 `builder-vX.Y.Z`）下載 `NFSU2-Android-Builder.exe`。

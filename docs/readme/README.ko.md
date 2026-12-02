@@ -37,7 +37,7 @@ Direct3D 9는 DXVK를 통해 Vulkan으로 변환됩니다. 에뮬레이터도 JI
 `SPEED2.EXE`를 변환하고, 포트를 컴파일한 뒤 직접 만든 키로 APK에 서명합니다.
 
 <p align="center">
-<img src="../images/builder.png" alt="NFSU2 Android Builder" width="560"/>
+<img src="../images/builder-ui.png" alt="NFSU2 Android Builder" width="560"/>
 </p>
 
 1. [Releases](https://github.com/gangg111/nfsu2-android/releases)(태그 `builder-vX.Y.Z`)에서 `NFSU2-Android-Builder.exe`를 내려받습니다.

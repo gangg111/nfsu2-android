@@ -37,7 +37,7 @@ Der Builder ist ein einzelnes Windows-Programm. Er lädt die benötigten Werkzeu
 übersetzt deine `SPEED2.EXE`, kompiliert die Portierung und signiert das APK mit deinem eigenen Schlüssel.
 
 <p align="center">
-<img src="../images/builder.png" alt="NFSU2 Android Builder" width="560"/>
+<img src="../images/builder-ui.png" alt="NFSU2 Android Builder" width="560"/>
 </p>
 
 1. Lade `NFSU2-Android-Builder.exe` unter [Releases](https://github.com/gangg111/nfsu2-android/releases) herunter (Tags `builder-vX.Y.Z`).
