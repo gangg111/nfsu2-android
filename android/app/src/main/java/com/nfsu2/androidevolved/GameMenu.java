@@ -34,6 +34,7 @@ final class GameMenu extends View {
         Supplier<Float> amount;          // 0..1: a slider row with the green bar
         Consumer<Float> setAmount;
         Supplier<Boolean> visible;       // null: always shown
+        Supplier<Boolean> enabled;       // null: always; a disabled row is drawn greyed out and does nothing
         Item(String label) { this.label = label; }
         boolean choice() { return left != null || right != null; }
     }
@@ -50,7 +51,7 @@ final class GameMenu extends View {
     private static final int FRAME = 0xFF040404, PANEL = 0xFF7C7878, ROW_SELECTED = 0xFF404040, ROW_TEXT = 0xFF303030,
             LIME = 0xFFCCF08C, WHITE = 0xFFFCFCFC, CIRCLE = 0xFFA8A8A8, BUTTON_BORDER = 0xFF888888, BUTTON_FILL = 0xFF060604,
             DIALOG_BORDER = 0xFFC0D4A4, DIALOG_INNER = 0xFF686868, DIALOG_BUTTON = 0xFF585858, DIALOG_BUTTON_TEXT = 0xFF949494,
-            TRACK = 0xFF60605E, GREEN = 0xFF68BA28;
+            TRACK = 0xFF60605E, GREEN = 0xFF68BA28, DISABLED = 0xFF5E5A5A, DISABLED_SELECTED = 0xFF6C6868;
     static final float W = 1600, H = 900;
     private static final float ROW_TOP = 196, ROW_H = 78, PANEL_BOTTOM = 740;
 
@@ -180,12 +181,13 @@ final class GameMenu extends View {
             RectF r = rowRect(i, scroll);
             boolean selected = i == row;
             if (selected) { fill.setColor(ROW_SELECTED); canvas.drawRoundRect(r, 18, 18, fill); }
-            int color = selected ? LIME : ROW_TEXT;
+            boolean enabled = item.enabled == null || item.enabled.get();
+            int color = !enabled ? (selected ? DISABLED_SELECTED : DISABLED) : selected ? LIME : ROW_TEXT;
             label(canvas, item.label, 130, r.centerY(), 46, color, false, Paint.Align.LEFT, item.value == null && item.amount == null ? 1280 : 640);
             RectF value = valueArea(r);
             if (item.amount != null) volumeBar(canvas, new RectF(value.left + 10, r.top, value.right - 10, r.bottom), item.amount.get());
             else if (item.value != null) label(canvas, item.value.get(), value.centerX(), r.centerY(), 46, color, false, Paint.Align.CENTER, value.width());
-            if (selected && (item.choice() || item.amount != null)) { arrow(canvas, leftArrow(r), -1); arrow(canvas, rightArrow(r), 1); }
+            if (selected && enabled && (item.choice() || item.amount != null)) { arrow(canvas, leftArrow(r), -1); arrow(canvas, rightArrow(r), 1); }
         }
         canvas.restore();
         if (scrollMax > 0) {  // where the visible rows sit in the whole list

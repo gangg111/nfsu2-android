@@ -339,6 +339,8 @@ public final class GameActivity extends NativeActivity {
                     b->{if(b==0)restartGame();});};}
         size.left=resize[0];size.right=resize[1];
         GameMenu.Item generation=screen.add(getString(R.string.frame_generation));
+        // Without Lossless.dll (the builder's row left empty, none on the phone) the row is greyed out.
+        generation.enabled=()->frameGenerationReady;
         generation.value=()->!frameGenerationReady?getString(R.string.frame_generation_missing)
                 :frameGeneration<=1?getString(R.string.telemetry_off):frameGeneration+"×";
         if(frameGenerationReady){
