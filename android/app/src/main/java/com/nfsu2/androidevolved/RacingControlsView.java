@@ -175,6 +175,11 @@ final class RacingControlsView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        if(hudEditing){   // the game HUD editor: the controls faint, the game's zones to drag
+            int saved=canvas.save();canvas.scale(scale,scale);
+            canvas.saveLayerAlpha(null,60);for(Control c:controls)if(!c.hidden&&!gearsOff(c))drawControl(canvas,c);canvas.restore();
+            drawHudEditor(canvas);canvas.restoreToCount(saved);return;
+        }
         if(hiddenByGamepad&&!editing)return;
         int saved=canvas.save(); canvas.scale(scale,scale);
         if(!editing&&opacity<1)canvas.saveLayerAlpha(null,Math.round(opacity*255));
@@ -675,7 +680,79 @@ final class RacingControlsView extends View {
     String style() { return style; }
     void setStyle(String value) { style=value;layouts.edit().putString("style",style).apply();layoutControls(); }
     boolean isRacing() { return racing; }
-    boolean isEditing() { return editing; }
+    boolean isEditing() { return editing||hudEditing; }
+
+    // ---- Game HUD editor ---------------------------------------------------------------------------------
+    // The game's HUD in four corner zones (widescreen.c, "The player's HUD layout"), dragged with a finger
+    // while the game runs: each move goes to the game at once. The activity keeps one layout per screen
+    // shape (folded, unfolded) and game mode.
+    interface HudEditor { void moved(float[] offsets); void done(boolean save); }
+    private boolean hudEditing; private HudEditor hudEditor;
+    private final float[] hudBoxes=new float[16],hudFetched=new float[8],hudOffsets=new float[8];
+    private int hudZone=-1; private float hudLastX,hudLastY;
+    boolean isHudEditing() { return hudEditing; }
+    void startHudEditing(float[] offsets,HudEditor editor) {
+        releaseAll();hudEditing=true;hudEditor=editor;hudZone=-1;
+        System.arraycopy(offsets,0,hudOffsets,0,8);invalidate();
+    }
+    /** The zones' boxes as the game drew them, and the offsets it drew them with. */
+    void setHudLayout(float[] boxes,float[] applied) {
+        System.arraycopy(boxes,0,hudBoxes,0,16);System.arraycopy(applied,0,hudFetched,0,8);
+        if(hudEditing)invalidate();
+    }
+    /** HUD units (640x480 from the screen centre) to view pixels: the height's 480 lines, or the width's 640. */
+    private float hudUnit() { float w=getWidth(),h=getHeight(); return w/h>=4f/3?h/480f:w/640f; }
+    private RectF hudZoneRect(int zone) {
+        if(Float.isNaN(hudBoxes[zone*4])||getWidth()==0)return null;
+        float u=hudUnit(),cx=getWidth()/2f,cy=getHeight()/2f;
+        float dx=hudOffsets[zone*2]-hudFetched[zone*2],dy=hudOffsets[zone*2+1]-hudFetched[zone*2+1];
+        return new RectF(cx+(hudBoxes[zone*4]+dx)*u-6,cy+(hudBoxes[zone*4+1]+dy)*u-6,
+                cx+(hudBoxes[zone*4+2]+dx)*u+6,cy+(hudBoxes[zone*4+3]+dy)*u+6);
+    }
+    /** Save, Cancel, Default: a row in the middle of the screen (view units / scale), clear of the corners. */
+    private RectF hudButton(int i) {
+        float w=getWidth()/scale,h=getHeight()/scale,bw=118,bh=34,gap=10,left=w/2-(3*bw+2*gap)/2,top=h*0.42f;
+        return new RectF(left+i*(bw+gap),top,left+i*(bw+gap)+bw,top+bh);
+    }
+    private void drawHudEditor(Canvas canvas) {
+        float width=line.getStrokeWidth();
+        for(int z=0;z<4;z++){RectF r=hudZoneRect(z);if(r==null)continue;
+            RectF s=new RectF(r.left/scale,r.top/scale,r.right/scale,r.bottom/scale);
+            fill.setColor(z==hudZone?0x33CCF08C:0x1ACCF08C);canvas.drawRoundRect(s,8,8,fill);
+            line.setColor(LIME);line.setStrokeWidth(z==hudZone?2.4f:1.6f);
+            if(z!=hudZone)line.setPathEffect(new android.graphics.DashPathEffect(new float[]{8,6},0));
+            canvas.drawRoundRect(s,8,8,line);line.setPathEffect(null);}
+        String[] labels={getContext().getString(R.string.save),getContext().getString(R.string.cancel),getContext().getString(R.string.editor_reset)};
+        for(int i=0;i<3;i++){RectF b=hudButton(i);
+            fill.setColor(0xFF060604);canvas.drawRoundRect(b,6,6,fill);
+            line.setStrokeWidth(1.6f);line.setColor(0xFF888888);canvas.drawRoundRect(new RectF(b.left+.8f,b.top+.8f,b.right-.8f,b.bottom-.8f),6,6,line);
+            panelText(canvas,labels[i],b.centerX(),b.centerY(),16,0xFFFCFCFC,Paint.Align.CENTER);}
+        line.setStrokeWidth(width);
+    }
+    private boolean hudTouch(MotionEvent e) {
+        int action=e.getActionMasked();float x=e.getX(),y=e.getY();
+        if(action==MotionEvent.ACTION_DOWN){
+            for(int i=0;i<3;i++)if(hudButton(i).contains(x/scale,y/scale)){
+                if(i==2){java.util.Arrays.fill(hudOffsets,0);hudEditor.moved(hudOffsets);invalidate();return true;}
+                hudEditing=false;hudZone=-1;hudEditor.done(i==0);invalidate();return true;
+            }
+            hudZone=-1;
+            for(int z=0;z<4;z++){RectF r=hudZoneRect(z);if(r!=null&&r.contains(x,y)){hudZone=z;break;}}
+            hudLastX=x;hudLastY=y;invalidate();return true;
+        }
+        if(action==MotionEvent.ACTION_MOVE&&hudZone>=0){
+            float u=hudUnit();
+            hudOffsets[hudZone*2]+=(x-hudLastX)/u;hudOffsets[hudZone*2+1]+=(y-hudLastY)/u;hudLastX=x;hudLastY=y;
+            RectF r=hudZoneRect(hudZone);   // keep the zone on the screen
+            if(r!=null){
+                if(r.left<0)hudOffsets[hudZone*2]-=r.left/u;else if(r.right>getWidth())hudOffsets[hudZone*2]-=(r.right-getWidth())/u;
+                if(r.top<0)hudOffsets[hudZone*2+1]-=r.top/u;else if(r.bottom>getHeight())hudOffsets[hudZone*2+1]-=(r.bottom-getHeight())/u;
+            }
+            hudEditor.moved(hudOffsets);invalidate();return true;
+        }
+        if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){hudZone=-1;invalidate();}
+        return true;
+    }
     float opacity() { return opacity; }
     void setOpacity(float value) { opacity=Math.max(.2f,Math.min(1,value));layouts.edit().putFloat("controls.opacity",opacity).apply();invalidate(); }
     /** The layout editor (grid, drag, toolbar), from the menu's "Edit button layout" row. */
@@ -755,9 +832,8 @@ final class RacingControlsView extends View {
     // World map M, Read SMS Tab, as the game lists its controls) and on the SMS envelope opens the messages
     // (Tab, like the SMS button). The game
     // reports where it draws them and whether they are shown (GameActivity.nativeHudTargets): boxes in
-    // 640x480 units from the screen centre. Those units are the height/480 on screens wider than 4:3, with
-    // the HUD left-anchored (its 0 is 320 units from the left edge), and the width/640 on narrower ones,
-    // whose 480 lines are the band centred in the height (Vert+). Controls on top of them win.
+    // 640x480 units from the screen centre. Those units are the height/480 on screens wider than 4:3 and
+    // the width/640 on narrower ones (Vert+). Controls on top of them win.
     private static final int MAP_SCAN = 0x32, ENGAGE_SCAN = 0x1c, SMS_SCAN = 0x0f;
     private final float[] hudTargets = new float[21];   // minimap, engage icon, envelope, menu left arrow: visible, x0, y0, x1, y1; then the transmission
     /** The gear buttons only matter with the manual transmission (the game's own setting, read from its
@@ -783,9 +859,11 @@ final class RacingControlsView extends View {
     /** Target i (0 minimap, 1 engage icon, 2 SMS envelope) in view pixels, null while the game does not show it. */
     private RectF hudTarget(int i) {
         if(hudTargets[i*5]==0||getWidth()==0)return null;
-        float w=getWidth(),h=getHeight(),unit=w/h>=4f/3?h/480f:w/640f,top=w/h>=4f/3?0:(h-480*unit)/2;
-        return new RectF((hudTargets[i*5+1]+320)*unit,top+(hudTargets[i*5+2]+240)*unit,
-                (hudTargets[i*5+3]+320)*unit,top+(hudTargets[i*5+4]+240)*unit);
+        // From the screen centre, like the HUD zones (hudZoneRect): the HUD is drawn around the centre and
+        // the player's layout moves it from there (left-anchored, taps missed on the folded screen, test 27).
+        float unit=hudUnit(),cx=getWidth()/2f,cy=getHeight()/2f;
+        return new RectF(cx+hudTargets[i*5+1]*unit,cy+hudTargets[i*5+2]*unit,
+                cx+hudTargets[i*5+3]*unit,cy+hudTargets[i*5+4]*unit);
     }
     private boolean onHudTarget(int i,float x,float y) {
         RectF r=racing&&lastGameMode?hudTarget(i):null;   // only while the game itself says it is driving
@@ -856,6 +934,7 @@ final class RacingControlsView extends View {
     private void releaseFingers() { for(Control c:fingers.values()) release(c); fingers.clear(); nitroFingers.clear(); updateNitroKey(); pointerRelease(); invalidate(); }
     void releaseAll() { releaseFingers(); dropNitro(); }
     @Override public boolean onTouchEvent(MotionEvent e) {
+        if(hudEditing)return hudTouch(e);
         if(editing)return editTouch(e);
         int action=e.getActionMasked(),index=e.getActionIndex(),id=e.getPointerId(index);
         if(hiddenByGamepad) {

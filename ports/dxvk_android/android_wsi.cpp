@@ -61,6 +61,19 @@ extern "C" void dxvkAndroidSetRenderSize(uint32_t width,uint32_t height){std::lo
        ANativeWindow_setBuffersGeometry(currentWindow,width,height,0)==0){bufferWidth=width;bufferHeight=height;}
 #endif
 }
+// The same window with another size (a foldable folded or unfolded): Android keeps the window, so
+// dxvkAndroidSetWindow does not see it. The buffers go to the new render size (or the window's own
+// size at native resolution) until the game's Reset sets them again.
+extern "C" void dxvkAndroidWindowResized(uint32_t width,uint32_t height,uint32_t render_width,uint32_t render_height){
+    std::lock_guard<std::mutex> guard(windowMutex);
+    screenWidth=width;screenHeight=height;renderWidth=render_width;renderHeight=render_height;
+#ifdef __ANDROID__
+    if(!currentWindow)return;
+    if(render_width&&render_height&&render_width<width&&render_height<height&&
+       ANativeWindow_setBuffersGeometry(currentWindow,render_width,render_height,0)==0){bufferWidth=render_width;bufferHeight=render_height;}
+    else if(ANativeWindow_setBuffersGeometry(currentWindow,0,0,0)==0)bufferWidth=bufferHeight=0;
+#endif
+}
 #ifdef __ANDROID__
 extern "C" void dxvkAndroidSurfaceDestroyed(VkSurfaceKHR surface){
     std::lock_guard<std::mutex> guard(windowMutex);
@@ -148,17 +161,22 @@ bool getDisplayMode(HMONITOR handle,uint32_t index,WsiMode* mode){
     *mode={sizes[index].width,sizes[index].height,{60,1},32,false};return true;
 }
 void getWindowSize(HWND window,uint32_t* width,uint32_t* height){std::lock_guard<std::mutex> guard(windowMutex);bool valid=currentWindow&&window==currentHandle;if(width)*width=valid?(bufferWidth?bufferWidth:screenWidth):0;if(height)*height=valid?(bufferHeight?bufferHeight:screenHeight):0;}
+// The game has one window. Android can replace it (folding a foldable moves the game to the other screen),
+// and the swap chain keeps the old handle until its next Present: a Reset in between changes the mode and
+// the buffers of the current window (test 32: setWindowMode refused the old handle, every Reset failed
+// with D3DERR_INVALIDCALL and the game hung).
+static bool gameWindow(HWND window){return currentWindow&&window;}
 void resizeWindow(HWND window,DxvkWindowState*,uint32_t width,uint32_t height){std::lock_guard<std::mutex> guard(windowMutex);
 #ifdef __ANDROID__
-if(currentWindow&&window==currentHandle&&ANativeWindow_setBuffersGeometry(currentWindow,width,height,0)==0){bufferWidth=width;bufferHeight=height;}
+if(gameWindow(window)&&ANativeWindow_setBuffersGeometry(currentWindow,width,height,0)==0){bufferWidth=width;bufferHeight=height;}
 #else
 (void)window;(void)width;(void)height;
 #endif
 }
 bool isWindow(HWND window){std::lock_guard<std::mutex> guard(windowMutex);return currentWindow&&window==currentHandle;}
 HMONITOR getWindowMonitor(HWND window){return isWindow(window)?monitor():nullptr;}
-bool setWindowMode(HMONITOR handle,HWND window,const WsiMode*,bool){return handle==monitor()&&isWindow(window);}
-bool enterFullscreenMode(HMONITOR handle,HWND window,DxvkWindowState*,bool){return handle==monitor()&&isWindow(window);}
-bool leaveFullscreenMode(HWND window,DxvkWindowState*){return isWindow(window);}
+bool setWindowMode(HMONITOR handle,HWND window,const WsiMode*,bool){std::lock_guard<std::mutex> guard(windowMutex);return handle==monitor()&&gameWindow(window);}
+bool enterFullscreenMode(HMONITOR handle,HWND window,DxvkWindowState*,bool){std::lock_guard<std::mutex> guard(windowMutex);return handle==monitor()&&gameWindow(window);}
+bool leaveFullscreenMode(HWND window,DxvkWindowState*){std::lock_guard<std::mutex> guard(windowMutex);return gameWindow(window);}
 bool restoreDisplayMode(HMONITOR handle){return handle==monitor();}
 }

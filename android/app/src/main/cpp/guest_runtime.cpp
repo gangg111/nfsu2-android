@@ -15,6 +15,8 @@
 #include "nfs_widescreen.h"
 #endif
 #include <array>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <map>
 #include <memory>
@@ -36,6 +38,7 @@
 #include <sys/stat.h>
 #include <cerrno>
 #include <deque>
+#include <cmath>
 #ifdef __ANDROID__
 #include <aaudio/AAudio.h>
 #endif
@@ -67,7 +70,7 @@ uint32_t g_icall_trace_idx, g_icall_count;
 
 // Defined with guestDrivingControls; guest_modules.inc posts a notice for the player.
 void postGuestNotice(const std::string& text);
-namespace hud_targets{void update();}  // defined after guestPresentedFrames
+namespace hud_targets{void update();void updateLayout();void requestRebuild();}  // defined after guestPresentedFrames
 namespace {
 std::atomic<uint32_t> displayWidth{1280},displayHeight{720};
 std::atomic<uint32_t> renderWidth{0},renderHeight{0};
@@ -200,6 +203,7 @@ std::atomic<bool> guestQuit{false};
 } // namespace
 bool guestQuitRequested(){return guestQuit.load();}
 void advanceDeferredPointer();  // touch press pacing, defined with setGuestPointer
+void applyDisplayResize();
 namespace {
 std::chrono::steady_clock::time_point bootDeadline;
 std::string guestThreadFault;
@@ -533,6 +537,8 @@ void d3dDispatch(){
     if(token==0x7e002110u&&result==0){
         presentedFrames.fetch_add(1,std::memory_order_relaxed);
         if(presentedFrames.load(std::memory_order_relaxed)%30==0)hud_targets::update();   // twice a second, while driving
+        hud_targets::updateLayout();   // the HUD zones the player can move, every frame (a few us)
+        applyDisplayResize();   // a fold or an unfold: the game changes its mode itself
         {static std::chrono::steady_clock::time_point lastPresent;auto at=std::chrono::steady_clock::now();
          if(lastPresent.time_since_epoch().count()){
              auto us=std::chrono::duration_cast<std::chrono::microseconds>(at-lastPresent).count();
@@ -1094,19 +1100,56 @@ extern "C" void recomp_unimpl(uint32_t va,const char* what) {
 extern "C" void recomp_dump_trace(const char*) {}
 std::array<AndroidRenderMode,6> guestRenderModes{};
 bool firstGameResolution=true;
-void configureAndroidResolutionModes(){
+void configureAndroidResolutionModes(bool first=true){
     guestRenderModes=androidRenderModes(displayWidth.load(),displayHeight.load(),renderWidth.load(),renderHeight.load());
     const uint32_t labels[]={0x78fa1c,0x78fa14,0x78fa08,0x78f9fc,0x78f9f0,0x78f9e4};
     const char* original[]={"640x480","800x600","1024x768","1280x960","1280x1024","1600x1200"};
     for(unsigned i=0;i<6;++i){
         uint32_t capacity=i<2?8:12;
-        if(std::strcmp(static_cast<const char*>(ptr(labels[i],capacity)),original[i]))throw GuestStop("Unexpected original resolution label");
+        if(first&&std::strcmp(static_cast<const char*>(ptr(labels[i],capacity)),original[i]))throw GuestStop("Unexpected original resolution label");
         std::memset(ptr(labels[i],capacity),0,capacity);
         if(i<4)std::snprintf(static_cast<char*>(ptr(labels[i],capacity)),capacity,"%u%%",(i+1)*25);
         else std::snprintf(static_cast<char*>(ptr(labels[i],capacity)),capacity,"%ux%u",guestRenderModes[i].width,guestRenderModes[i].height);
         write32(0x800538+i*4,guestRenderModes[i].width);write32(0x800550+i*4,guestRenderModes[i].height);
     }
-    write32(0x870d1c,5);
+    if(first)write32(0x870d1c,5);
+}
+// A foldable folded or unfolded while the game runs: Android keeps the window and changes its size. The
+// render size keeps its share of the screen's pixels and the game changes its mode itself: 0x5D2850,
+// called every frame, sees [0x8709D1], asks the selector (nfs_android_resolution) and resets the device
+// (0x5D1C40), as after a resolution change in its options. Without it the old frame was stretched or
+// squeezed onto the new screen.
+std::atomic<bool> displayResizePending{false};
+std::atomic<int> renderPercent{-1};   // from the options; -1: keep the size Java gave
+// The render size for a window: its share of the window (or 720 lines at the window's shape), even, at
+// least 320x240 and not over the window.
+bool fitRenderSize(unsigned width,unsigned height,unsigned& w,unsigned& h){
+    int percent=renderPercent.load();
+    if(percent<0||!width||!height)return false;
+    double fw=percent?width*percent/100.0:720.0*width/height,fh=percent?height*percent/100.0:720.0;
+    w=std::min(width,std::max(320u,unsigned(std::lround(fw/2))*2u));
+    h=std::min(height,std::max(240u,unsigned(std::lround(fh/2))*2u));
+    return true;
+}
+void guestDisplayResized(unsigned width,unsigned height){
+    unsigned oldWidth=displayWidth.load(),oldHeight=displayHeight.load();
+    if(!width||!height||(width==oldWidth&&height==oldHeight))return;
+    unsigned w=renderWidth.load(),h=renderHeight.load();
+    if(w&&h&&fitRenderSize(width,height,w,h)){renderWidth=w;renderHeight=h;}
+    displayWidth=width;displayHeight=height;
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+    setD3D9WindowResized(width,height,w,h);
+#endif
+    displayResizePending=true;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Display resized %ux%u -> %ux%u, render %ux%u",oldWidth,oldHeight,width,height,w,h);
+}
+// Guest thread, once per presented frame.
+void applyDisplayResize(){
+    if(!displayResizePending.load(std::memory_order_relaxed)||!renderWidth.load()||firstGameResolution)return;
+    displayResizePending=false;
+    configureAndroidResolutionModes(false);
+    firstGameResolution=true;   // the selector takes slot 5 (the window's size): the game's own pick was 4, 1280x720 (test 31)
+    *static_cast<uint8_t*>(ptr(0x008709D1u,1))=1;   // [0x8709D1]: resolution change pending, as from the options
 }
 extern "C" int nfs_android_resolution(){
     uint32_t width=renderWidth.load(),height=renderHeight.load();if(!width||!height)return 0;
@@ -1115,6 +1158,7 @@ extern "C" int nfs_android_resolution(){
     width=guestRenderModes[index].width;height=guestRenderModes[index].height;
     if(!memory->writable(arg(0),4)||!memory->writable(arg(1),4))throw GuestStop("Invalid guest resolution outputs");
     write32(arg(0),width);write32(arg(1),height);ret(0,2);nfs_widescreen_set_resolution(width,height);
+    hud_targets::requestRebuild();   // the kept menu geometry was made for the old shape
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest render resolution %ux%u slot=%u via original selector",width,height,index);
     return 1;
 }
@@ -1238,11 +1282,25 @@ void setGuestPadConnected(bool connected){
     inputPadConnected=connected;if(!connected)inputPad=InputPad{};
 }
 bool guestGamepadInUse(){return inputPadAcquired.load()>0;}
-void setGuestDisplaySize(unsigned width,unsigned height){displayWidth=width;displayHeight=height;}
-void setGuestResolution(unsigned width,unsigned height){
+// The window's own size decides the render size: Java's display metrics on a foldable can be the other
+// screen's (test 29: a 2520x1080 window got 1638x1476, 75% of the unfolded screen, and the frame was
+// squeezed onto it).
+void setGuestDisplaySize(unsigned width,unsigned height){
+    if(guestImageLoaded.load()){guestDisplayResized(width,height);return;}
+    displayWidth=width;displayHeight=height;
+    unsigned w,h;
+    if(width&&height&&renderWidth.load()&&fitRenderSize(width,height,w,h)&&(w!=renderWidth.load()||h!=renderHeight.load())){
+        renderWidth=w;renderHeight=h;
+#if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+        setD3D9RenderSize(w,h);
+#endif
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Render resolution fitted to the %ux%u window: %ux%u",width,height,w,h);
+    }
+}
+void setGuestResolution(unsigned width,unsigned height,int percent){
     std::lock_guard<MachineMutex> lock(machine);if(memory)return;
     if(width<320||height<240||width>8192||height>8192){renderWidth=renderHeight=0;return;}
-    renderWidth=width;renderHeight=height;
+    renderWidth=width;renderHeight=height;renderPercent=percent;
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
     setD3D9RenderSize(width,height);
 #endif
@@ -1285,7 +1343,7 @@ struct Reader{
     uint32_t u(uint32_t va){if(!ok||!memory->readable(va,4)){ok=false;return 0;}return read32(va);}
     float f(uint32_t va){uint32_t v=u(va);float x;std::memcpy(&x,&v,4);return x;}
 };
-struct Found{bool seen=false,visible=false;float x=0,y=0,w=0,h=0;int copy=0,copies=0;};
+struct Found{bool seen=false,visible=false;float x=0,y=0,w=0,h=0;int copy=0,copies=0;uint32_t object=0;};
 void walk(Reader& r,uint32_t object,int depth,float px,float py,bool parentHidden,Found& mask,Found& icon,Found& envelope,Found& popup,Found& arrow,int& budget){
     for(int guard=0;object&&r.ok&&guard<2000&&budget-->0;++guard,object=r.u(object+4)){
         uint32_t hash=r.u(object+0x10),type=r.u(object+0x18),data=r.u(object+0x2c);
@@ -1299,18 +1357,77 @@ void walk(Reader& r,uint32_t object,int depth,float px,float py,bool parentHidde
         bool shown=hit==&popup?!(r.u(object+0x1c)&1u):!hidden;
         if(hit&&data){++hit->copies;
             if(!hit->seen||(!hit->visible&&shown)){float w=r.f(data+0x38),h=r.f(data+0x3c);
-                if(r.ok){int copies=hit->copies;*hit={true,shown,x,y,w,h,copies,copies};}}}
+                if(r.ok){int copies=hit->copies;*hit={true,shown,x,y,w,h,copies,copies,object};}}}
         if(type==5&&depth<8)walk(r,r.u(object+0x64),depth+1,x,y,hidden,mask,icon,envelope,popup,arrow,budget);
     }
 }
+// The zone a point of the HUD belongs to, as updateLayout sorts whole elements: none across the middle.
+int zoneAt(float x,float y){return std::fabs(x)<80?-1:(x<0?0:1)+(y<0?0:2);}
+bool drawnMove(Reader& r,uint32_t object,float& dx,float& dy);   // with updateLayout, below
 Box box(const Found& f,float grow){
     Box b;if(!f.seen)return b;
     float x=f.x,y=f.y;nfs_widescreen_hud_point(&x,&y);
+    // The player's HUD layout: the move the piece is drawn with (its block's zone, which the anchor's own
+    // corner is not always: on the folded screen the minimap and SMS taps missed, test 26).
+    {Reader r;float dx,dy;if(!drawnMove(r,f.object,dx,dy))nfs_hud_zone_delta(zoneAt(f.x,f.y),&dx,&dy);x+=dx;y+=dy;}
     b.visible=f.visible;b.x0=x-f.w/2-grow;b.y0=y-f.h/2-grow;b.x1=x+f.w/2+grow;b.y1=y+f.h/2+grow;return b;
 }
+#ifdef NFS_DIAGNOSTICS
+// HUD layout research (moving the game's HUD on wide screens): every object of the HUD_* packages with
+// its position, size and whether it passes the widescreen hooks, where the port can move it. Written a
+// few times while driving.
+struct Probe{unsigned hits=0;int site=-1;float x=0,y=0;};
+std::unordered_map<uint32_t,Probe> probes;   // render thread only (hooks and update run there)
+void probe(int site,uint32_t data,float x,float y){Probe& p=probes[data];++p.hits;p.site=site;p.x=x;p.y=y;}
+void dumpObjects(Reader& r,const char* package,uint32_t object,int depth,float px,float py,int& lines){
+    for(int guard=0;object&&r.ok&&guard<500&&lines<400;++guard,object=r.u(object+4)){
+        uint32_t hash=r.u(object+0x10),type=r.u(object+0x18),flags=r.u(object+0x1c),data=r.u(object+0x2c);
+        float lx=data?r.f(data+0x1c):0,ly=data?r.f(data+0x20):0,x=px+lx,y=py+ly;
+        float s0=data?r.f(data+0x38):0,s1=data?r.f(data+0x3c):0,s2=data?r.f(data+0x40):0;
+        if(!r.ok)return;
+        auto found=probes.find(data);
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD dump %s d%d hash=%08x type=%u flags=%x local=(%.1f,%.1f) abs=(%.1f,%.1f) size=(%.1f,%.1f,%.1f) data=%08x hook=%d n=%u at=(%.1f,%.1f)",
+            package,depth,hash,type,flags,lx,ly,x,y,s0,s1,s2,data,found!=probes.end()?found->second.site:-1,
+            found!=probes.end()?found->second.hits:0u,found!=probes.end()?found->second.x:0.f,found!=probes.end()?found->second.y:0.f);
+        ++lines;
+        if(type==5&&depth<8)dumpObjects(r,package,r.u(object+0x64),depth+1,x,y,lines);
+    }
+}
+void dumpHud(){
+    static int calls=0;static std::map<std::string,int> dumpsPerMode;
+    if(++calls%6)return;   // every 3 s, three times per set of HUD packages (free roam, drag, drift...)
+    Reader r;int lines=0;
+    uint32_t manager=r.u(0x008384C4u),engine=manager?r.u(manager+8):0;
+    std::string modes;   // the set of HUD packages, by their name pointers
+    if(engine)for(uint32_t list:{0xe4u,0xf4u})
+        for(uint32_t package=r.u(engine+list),guard=0;r.ok&&package&&guard<64;package=r.u(package+4),++guard){
+            uint32_t name=r.u(package+0x0c);
+            if(!r.ok||!name||r.u(name)!=0x5F445548u)continue;
+            modes+=std::to_string(r.u(name+4))+std::to_string(r.u(name+8))+" ";
+        }
+    int& dumps=dumpsPerMode[modes];
+    if(dumps>=3){probes.clear();return;}
+    ++dumps;
+    if(engine)for(uint32_t list:{0xe4u,0xf4u})
+        for(uint32_t package=r.u(engine+list),guard=0;r.ok&&package&&guard<64;package=r.u(package+4),++guard){
+            uint32_t name=r.u(package+0x0c);
+            if(!r.ok||!name||r.u(name)!=0x5F445548u)continue;
+            char text[48]={};for(int i=0;i<47;++i){uint32_t word=r.u((name+i)&~3u);if(!r.ok)break;char c=char(word>>(8*((name+i)&3u)));if(!c)break;text[i]=c;}
+            dumpObjects(r,text,r.u(package+0x4c),0,0,0,lines);
+        }
+    unsigned outside=0,hits=0;for(auto& [data,p]:probes){hits+=p.hits;(void)data;}
+    for(auto& [data,p]:probes)if(p.hits)++outside;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD dump %d: %d objects, %u hooked objects, %u hook calls in 3 s",dumps,lines,outside,hits);
+    for(auto& [data,p]:probes)if(p.hits)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD hook data=%08x site=%d n=%u at=(%.1f,%.1f)",data,p.site,p.hits,p.x,p.y);
+    probes.clear();
+}
+#endif
 // Only while driving (the driving key map is installed: no level is loading) and only packages named
 // HUD_* (HUD_SingleRace.fng and the other modes' HUDs), twice a second.
 void update(){
+#ifdef NFS_DIAGNOSTICS
+    if(inputDrivingMode.load())dumpHud();
+#endif
     // Outside driving the boxes go: the last engage pop-up stayed over the dealer's left arrow and a tap
     // there sent Enter (buy) instead of the previous car.
     bool driving=inputDrivingMode.load();
@@ -1352,6 +1469,294 @@ void update(){
     std::lock_guard<std::mutex> lock(mutex);minimap=map;engage=enter;hud_targets::envelope=box(envelope,4);menuLeft=left;
 }
 }
+namespace hud_targets {
+// The player's HUD layout (widescreen.c, "The player's HUD layout"): every frame, while driving, the top
+// elements of the HUD_* packages are sorted into the four corner zones by the box they and their children
+// are drawn in; an element across the middle (a full-width group, a centred counter) is split into its
+// children, a centred leaf stays put. Hidden elements are left out until they show.
+// How the HUD is drawn (SPEED2.EXE): each object keeps its drawn geometry (object+0x58) and the draw at
+// 0x5370A0 reuses it until the game itself marks the object dirty; then the type's builder (0x536A50
+// images, 0x536C80 texts...) makes it again through 0x51B0B0, where the HUD hook moves it. The speedometer
+// dial, the cash counter and most of the HUD are built once at load and never again (tests 18-20: setting
+// the dirty bit from the port did not make them built again), so the geometry itself is moved: the
+// cache's list of quads (cache+0x18, a ring with the sentinel in the cache) holds four vertices per node
+// at node+0x10, x and y every 0x10 bytes, in the HUD's own units (0x5C5020 turns them into clip space).
+// The geometry is moved at its draw (0x51A5D0, hook at 0x51A5D6 with ecx = the cache), so pieces the
+// game builds again every frame (the minimap, the pulse around a blip) move too, scaled or not (test 22:
+// moved at the build hook, the pulse went off its blip). A node's first vertex tells which geometry it
+// holds: the one moved here last time, or a new one from the game.
+//
+// Which pieces are drawn: the HUD keeps unused pieces as hidden objects and parks others off the screen.
+// The draw of a cache counts at cache+0x10, so a piece is drawn when that count changed lately.
+struct Drawn{uint32_t count,changed;};
+std::unordered_map<uint32_t,Drawn> draws;    // by cache
+uint32_t layoutFrames=0;
+std::atomic<bool> censusWanted{true};        // a new layout to log (diagnostics)
+void observe(int site,uint32_t data,float x,float y){
+    (void)site;(void)data;
+#ifdef NFS_DIAGNOSTICS
+    probe(site,data,x,y);
+#else
+    (void)x;(void)y;
+#endif
+}
+bool drawnNow(Reader& r,uint32_t object){
+    uint32_t cache=r.u(object+0x58);
+    if(!r.ok||!cache)return false;
+    uint32_t count=r.u(cache+0x10);
+    if(!r.ok)return false;
+    auto it=draws.find(cache);
+    if(it==draws.end()){draws[cache]={count,layoutFrames-1000};return false;}
+    if(it->second.count!=count){it->second.count=count;it->second.changed=layoutFrames;}
+    return layoutFrames-it->second.changed<=10;
+}
+struct Bounds{float x0=1e9f,y0=1e9f,x1=-1e9f,y1=-1e9f;
+    bool any()const{return x1>=x0;}
+    void add(float a,float b,float c,float d){x0=std::min(x0,a);y0=std::min(y0,b);x1=std::max(x1,c);y1=std::max(y1,d);}
+    void add(const Bounds& o){if(o.any())add(o.x0,o.y0,o.x1,o.y1);}};
+bool onScreen(float x,float y){return std::fabs(y)<=250&&std::fabs(x)<=460;}
+// What the first vertex of each node was left at here, and the move it carries then.
+struct Moved{float x,y,dx,dy;uint32_t frame;};
+std::unordered_map<uint32_t,Moved> moved;    // by node
+uint32_t movedNodes=0;
+void carried(uint32_t node,float x,float y,float& dx,float& dy);
+bool ringOk(Reader& r,uint32_t cache);
+struct DrawnBox{Bounds b;uint32_t frame;};
+std::unordered_map<uint32_t,DrawnBox> drawnBoxes;   // by cache: its box at its last draw
+// Where a kept geometry is drawn, without the move (dx,dy) it carries, in the units of the anchors
+// (centred: x runs from 0 to 2/[0x79AC10]; y is centred on 240 at any height, because on screens
+// narrower than 4:3 the Vert+ offset after 0x79AC14 keeps 240 in the middle, test 25 unfolded).
+// Read at its draw, right after it got its move, so the move it carries is known (test 23: read between
+// frames, a text the game had made again counted its move twice).
+bool geometryBounds(Reader& r,uint32_t cache,Bounds& b,float dx,float dy){
+    if(!cache)return false;
+    float sx=r.f(0x0079AC10u);
+    if(!r.ok||!(sx>0)||!ringOk(r,cache))return false;
+    float cx=1/sx,cy=240;
+    uint32_t ring=cache+0x18;
+    for(uint32_t node=r.u(ring),guard=0;node&&node!=ring&&r.ok&&guard<256;node=r.u(node),++guard){
+        uint32_t q=node+0x10;
+        // A quad whose four colours (quad+0x60, one per vertex, alpha in the last byte: 0x5C5020) are
+        // all clear shows nothing: the gauges the player has not picked in the game's HUD tuning.
+        uint32_t alpha=0;for(uint32_t k=0;k<4;++k)alpha|=r.u(q+0x60+k*4)>>24;
+        if(!alpha)continue;
+        Bounds quad;
+        for(uint32_t k=0;k<4;++k){float vx=r.f(q+k*0x10)-dx-cx,vy=r.f(q+k*0x10+4)-dy-cy;
+            if(r.ok&&std::fabs(vx)<2000&&std::fabs(vy)<2000)quad.add(vx,vy,vx,vy);}
+        // A texture page drawn whole (256x256 behind the speedometer, test 24) is mostly clear in its
+        // texture: no HUD piece in a corner is that big, so it does not size the zone.
+        if(quad.any()&&(quad.x1-quad.x0<250||quad.y1-quad.y0<250))b.add(quad);
+    }
+    return r.ok;   // kept geometry read, even when nothing of it shows
+}
+// What an object and its children show on the screen: drawn pieces inside the 640x480 area (wider
+// screens included). An image's size is its width and height; a text's is a scale, so it counts as a
+// 40x16 box around its anchor (game.log HUD dump, test 17).
+Bounds subtree(Reader& r,uint32_t object,float px,float py,int depth,int& budget){
+    Bounds b;
+    if(budget--<=0)return b;
+    uint32_t type=r.u(object+0x18),data=r.u(object+0x2c);
+    float x=px+(data?r.f(data+0x1c):0),y=py+(data?r.f(data+0x20):0);
+    bool drawnHere=data&&onScreen(x,y)&&(type==1||type==2)&&drawnNow(r,object);
+    if(drawnHere){auto g=drawnBoxes.find(r.u(object+0x58));if(g!=drawnBoxes.end()){b.add(g->second.b);}
+        else if(type==1){float w=r.f(data+0x38),h=r.f(data+0x3c);if(r.ok&&w>0&&h>0&&w<600&&h<600)b.add(x-w/2,y-h/2,x+w/2,y+h/2);}
+        else b.add(x-20,y-8,x+20,y+8);}
+    if(type==5&&depth<8)for(uint32_t child=r.u(object+0x64),guard=0;child&&r.ok&&guard<500;child=r.u(child+4),++guard)
+        b.add(subtree(r,child,x,y,depth+1,budget));
+    return b;
+}
+// The pieces the player moves: the top elements of the HUD_* packages, a group whole unless its drawn
+// pieces spread wider than a corner (then its children). A unit with nothing drawn now is placed by its
+// anchor, so a piece that shows up later is already in its corner.
+struct Unit{uint32_t object,data;Bounds b;float x,y;};
+void collectUnits(Reader& r,uint32_t first,float px,float py,int depth,int& budget,std::vector<Unit>& units){
+    for(uint32_t object=first,guard=0;object&&r.ok&&guard<500&&budget>0;object=r.u(object+4),++guard){
+        uint32_t type=r.u(object+0x18),data=r.u(object+0x2c);
+        float x=px+(data?r.f(data+0x1c):0),y=py+(data?r.f(data+0x20):0);
+        Bounds b=subtree(r,object,px,py,depth,budget);
+        if(!r.ok)return;
+        bool group=type==5&&depth<8;
+        if(group&&(b.any()?(b.x1-b.x0>300||b.y1-b.y0>220):!onScreen(x,y)))collectUnits(r,r.u(object+0x64),x,y,depth+1,budget,units);
+        else if(data&&(b.any()||onScreen(x,y)))units.push_back({object,data,b,x,y});
+    }
+}
+// The speedometer, the minimap with its compass, the cash counter: each is many separate objects (game.log
+// HUD dump, test 18: the dial, the needle and a group of seven pieces of the speedometer are siblings).
+// Units whose drawn boxes touch are glued into one block and the block goes to the corner of its centre,
+// so no piece of it stays behind; a block across the middle stays put. A chain spreading over more than
+// a corner (pieces touching across the screen) is not glued.
+std::unordered_map<uint32_t,int> placed;     // unit object -> zone
+void sortZones(std::vector<Unit>& units,Bounds zones[4]){
+    size_t n=units.size();std::vector<size_t> root(n);
+    for(size_t i=0;i<n;++i)root[i]=i;
+    auto find=[&](size_t i){while(root[i]!=i)i=root[i]=root[root[i]];return i;};
+    const float gap=6;
+    for(size_t i=0;i<n;++i)if(units[i].b.any())for(size_t j=i+1;j<n;++j)if(units[j].b.any()){
+        const Bounds &p=units[i].b,&q=units[j].b;
+        if(p.x0-gap<=q.x1&&q.x0-gap<=p.x1&&p.y0-gap<=q.y1&&q.y0-gap<=p.y1)root[find(i)]=find(j);
+    }
+    std::vector<Bounds> blocks(n);
+    for(size_t i=0;i<n;++i)blocks[find(i)].add(units[i].b);
+    for(size_t i=0;i<n;++i){
+        const Unit& u=units[i];
+        Bounds block=blocks[find(i)];
+        if(block.any()&&(block.x1-block.x0>360||block.y1-block.y0>260))block=u.b;   // not glued
+        float cx=block.any()?(block.x0+block.x1)/2:u.x,cy=block.any()?(block.y0+block.y1)/2:u.y;
+        if(std::fabs(cx)<80)continue;
+        int zone=(cx<0?0:1)+(cy<0?0:2);
+        placed[u.object]=zone;
+        zones[zone].add(u.b);
+    }
+}
+void writeFloat(uint32_t va,float v){uint32_t u;std::memcpy(&u,&v,4);write32(va,u);}
+// The ring of quads of a kept geometry, when it closes (the cache may be half made or freed).
+bool ringOk(Reader& r,uint32_t cache){
+    uint32_t ring=cache+0x18,node=r.u(ring),guard=0;
+    while(node&&node!=ring&&r.ok&&guard<256){node=r.u(node);++guard;}
+    return r.ok&&node==ring;
+}
+// The move the geometry of a node carries now: the one given here, unless the game made it again.
+void carried(uint32_t node,float x,float y,float& dx,float& dy){
+    auto m=moved.find(node);
+    if(m!=moved.end()&&m->second.x==x&&m->second.y==y){dx=m->second.dx;dy=m->second.dy;}else dx=dy=0;
+}
+void moveGeometry(Reader& r,uint32_t cache,float dx,float dy){
+    if(!ringOk(r,cache))return;
+    uint32_t ring=cache+0x18;
+    for(uint32_t node=r.u(ring),guard=0;node&&node!=ring&&r.ok&&guard<256;node=r.u(node),++guard){
+        uint32_t q=node+0x10;
+        float x=r.f(q),y=r.f(q+4);
+        if(!r.ok)return;
+        float hx,hy;carried(node,x,y,hx,hy);
+        float mx=dx-hx,my=dy-hy;
+        if(mx!=0||my!=0){
+            for(uint32_t k=0;k<4;++k){uint32_t v=q+k*0x10;
+                float vx=r.f(v),vy=r.f(v+4);if(!r.ok)return;
+                writeFloat(v,vx+mx);writeFloat(v+4,vy+my);}
+            ++movedNodes;
+        }
+        moved[node]={x+mx,y+my,dx,dy,layoutFrames};
+    }
+}
+// The move of every kept geometry of the HUD packages, for its draw: the zone's move of the unit it
+// belongs to, none outside the units (so a piece that left a unit goes back where the game put it).
+struct Target{float dx,dy;};
+std::unordered_map<uint32_t,Target> targets;   // by cache
+bool drawnMove(Reader& r,uint32_t object,float& dx,float& dy){
+    uint32_t cache=object?r.u(object+0x58):0;
+    auto t=r.ok&&cache?targets.find(cache):targets.end();
+    if(t==targets.end())return false;
+    dx=t->second.dx;dy=t->second.dy;return true;
+}
+void drawGeometry(uint32_t cache){
+    auto t=targets.find(cache);
+    if(t==targets.end())return;
+    Reader r;moveGeometry(r,cache,t->second.dx,t->second.dy);
+    Bounds b;if(geometryBounds(r,cache,b,t->second.dx,t->second.dy))drawnBoxes[cache]={b,layoutFrames};
+}
+void moveAll(Reader& r,uint32_t first,int zone,int depth,int& budget){
+    for(uint32_t object=first,guard=0;object&&r.ok&&guard<500&&budget>0;object=r.u(object+4),++guard,--budget){
+        auto p=placed.find(object);
+        int z=p!=placed.end()?p->second:zone;
+        uint32_t type=r.u(object+0x18),cache=r.u(object+0x58);
+        if(!r.ok)return;
+        float dx=0,dy=0;if(z>=0)nfs_hud_zone_delta(z,&dx,&dy);
+        if(type!=5&&cache)targets[cache]={dx,dy};
+        if(type==5&&depth<8)moveAll(r,r.u(object+0x64),z,depth+1,budget);
+    }
+}
+std::mutex layoutMutex;Bounds layoutZones[4];std::string layoutMode;
+std::string lastKey;
+// After a change of the screen's shape (a fold or an unfold) the FE scale is new, but every object keeps
+// the geometry it was built with (0x5370A0, see markRebuild): the menu stayed laid out for the other
+// screen until another screen was opened (tests 33-38). For a few frames every object of every loaded
+// package is made to build its geometry again (test 39: UI_Main at x=205 folded, -35 unfolded, at once).
+std::atomic<int> rebuildFrames{0};
+void requestRebuild(){rebuildFrames=3;}
+void markRebuild(Reader& r,uint32_t first,int depth,int& budget){
+    for(uint32_t object=first,guard=0;object&&r.ok&&guard<1000&&budget-->0;object=r.u(object+4),++guard){
+        uint32_t flags=r.u(object+0x1c);if(!r.ok)return;
+        if(!(flags&0x02000000u))write32(object+0x1c,flags|0x02000000u);
+        // 0x5370A0 draws the kept geometry while its cache is valid (cache+0x0C bit 1) and the object has
+        // no rebuild bit; the bit alone did not do it (test 38: UI_Main kept x=-35 on the folded screen
+        // until another screen was opened), so the cache is made invalid too.
+        if(uint32_t cache=r.u(object+0x58);cache){uint32_t state=r.u(cache+0x0c);if(r.ok&&(state&2u))write32(cache+0x0c,state&~2u);}
+        if(r.u(object+0x18)==5&&depth<12)markRebuild(r,r.u(object+0x64),depth+1,budget);
+    }
+}
+void rebuildFrontend(){
+    Reader r;int budget=40000;
+    uint32_t manager=r.u(0x008384C4u),engine=manager?r.u(manager+8):0;
+    if(engine)for(uint32_t list:{0xe4u,0xf4u})
+        for(uint32_t package=r.u(engine+list),guard=0;r.ok&&package&&guard<64;package=r.u(package+4),++guard)
+            markRebuild(r,r.u(package+0x4c),0,budget);
+}
+void updateLayout(){
+    if(rebuildFrames.load()>0){rebuildFrontend();--rebuildFrames;}
+    nfs_hud_probe=observe;
+    nfs_hud_draw=drawGeometry;
+    ++layoutFrames;
+    Bounds zones[4];std::string mode;
+    placed.clear();
+    std::vector<uint32_t> packages;
+    if(inputDrivingMode.load()){
+        Reader r;int budget=4000;
+        uint32_t manager=r.u(0x008384C4u),engine=manager?r.u(manager+8):0;
+        if(engine)for(uint32_t list:{0xe4u,0xf4u})
+            for(uint32_t package=r.u(engine+list),guard=0;r.ok&&package&&guard<64;package=r.u(package+4),++guard){
+                uint32_t name=r.u(package+0x0c);
+                if(!r.ok||!name||r.u(name)!=0x5F445548u)continue;   // "HUD_"
+                if(mode.empty())for(uint32_t i=0;i<40;++i){uint32_t word=r.u((name+i)&~3u);if(!r.ok)break;
+                    char c=char(word>>(8*((name+i)&3u)));if(!c||c=='.')break;mode+=c;}
+                packages.push_back(package);
+            }
+        std::string key=mode;for(uint32_t package:packages)key+=" "+std::to_string(package);
+        if(key!=lastKey){lastKey=key;censusWanted=true;}
+        std::vector<Unit> units;
+        for(uint32_t package:packages)collectUnits(r,r.u(package+0x4c),0,0,0,budget,units);
+        if(r.ok){
+            sortZones(units,zones);
+            int moveBudget=6000;
+            targets.clear();for(uint32_t package:packages)moveAll(r,r.u(package+0x4c),-1,0,moveBudget);
+        }else mode.clear();
+    }else{lastKey.clear();targets.clear();}
+    // Forget nodes and caches not seen for a while (freed with their package).
+    if(layoutFrames%600==0){
+        for(auto it=moved.begin();it!=moved.end();)it=layoutFrames-it->second.frame>600?moved.erase(it):std::next(it);
+        if(draws.size()>4096)draws.clear();
+        for(auto it=drawnBoxes.begin();it!=drawnBoxes.end();)it=layoutFrames-it->second.frame>600?drawnBoxes.erase(it):std::next(it);
+    }
+#ifdef NFS_DIAGNOSTICS
+    {static int logged=0;static uint32_t next=0;
+     bool now=censusWanted.exchange(false)||int32_t(layoutFrames-next)>=0;
+     if(now&&!mode.empty()&&logged<60){++logged;next=layoutFrames+300;
+        size_t drawnCount=0;for(auto& [c,d]:draws)if(layoutFrames-d.changed<=10)++drawnCount;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD layout %s: %zu drawn, %zu placed, %u nodes moved so far, %zu nodes kept; scale %.5f,%.5f; zones %.0f,%.0f-%.0f,%.0f | %.0f,%.0f-%.0f,%.0f | %.0f,%.0f-%.0f,%.0f | %.0f,%.0f-%.0f,%.0f",
+            mode.c_str(),drawnCount,placed.size(),movedNodes,moved.size(),Reader{}.f(0x0079AC10u),Reader{}.f(0x0079AC14u),
+            zones[0].x0,zones[0].y0,zones[0].x1,zones[0].y1,zones[1].x0,zones[1].y0,zones[1].x1,zones[1].y1,
+            zones[2].x0,zones[2].y0,zones[2].x1,zones[2].y1,zones[3].x0,zones[3].y0,zones[3].x1,zones[3].y1);
+        if(logged<=6)for(auto& [object,zone]:placed){Reader r;uint32_t data=r.u(object+0x2c),cache=r.u(object+0x58);
+            float dx,dy;nfs_hud_zone_delta(zone,&dx,&dy);
+            uint32_t node=cache?r.u(cache+0x18):0;float vx=node&&node!=cache+0x18?r.f(node+0x10):0,vy=node&&node!=cache+0x18?r.f(node+0x14):0;
+            Bounds g;{auto d=drawnBoxes.find(cache);if(d!=drawnBoxes.end())g=d->second.b;}(void)data;
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD placed object=%08x hash=%08x type=%u zone=%d move=(%.0f,%.0f) cache=%08x v0=(%.1f,%.1f) box=%.0f,%.0f-%.0f,%.0f",
+                object,r.u(object+0x10),r.u(object+0x18),zone,dx,dy,cache,vx,vy,g.x0,g.y0,g.x1,g.y1);}
+    }}
+#endif
+    std::lock_guard<std::mutex> lock(layoutMutex);
+    for(int i=0;i<4;++i)layoutZones[i]=zones[i];
+    layoutMode=mode;
+}
+}
+void guestHudLayout(float out[16],std::string& mode){
+    std::lock_guard<std::mutex> lock(hud_targets::layoutMutex);
+    for(int i=0;i<4;++i){const auto& b=hud_targets::layoutZones[i];float dx,dy;nfs_hud_zone_delta(i,&dx,&dy);
+        float* o=out+i*4;
+        if(!b.any()){o[0]=o[1]=o[2]=o[3]=std::nanf("");continue;}
+        o[0]=b.x0+dx;o[1]=b.y0+dy;o[2]=b.x1+dx;o[3]=b.y1+dy;}
+    mode=hud_targets::layoutMode;
+}
+void setGuestHudOffsets(const float dxdy[8]){nfs_hud_set_zone_offsets(dxdy);hud_targets::censusWanted=true;}
 void guestHudTargets(float out[21]){
     std::lock_guard<std::mutex> lock(hud_targets::mutex);
     const hud_targets::Box* boxes[4]={&hud_targets::minimap,&hud_targets::engage,&hud_targets::envelope,&hud_targets::menuLeft};

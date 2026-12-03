@@ -26,6 +26,7 @@
 0x005C7296  radar mask height (480.0)
 0x0051B198  HUD element position (HudHook)
 0x0051D655  radar blip position (BlipsHook)
+0x0051A5D6  FE kept geometry about to be drawn (ecx = cache): the port moves HUD pieces here
 0x004C6759  HUD element position (HudHook2)
 0x0050516F  stop sign position (StopSignHook)
 0x00536A32  FMV quad extents (FMVWidescreenMode 1)

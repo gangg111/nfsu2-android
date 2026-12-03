@@ -67,4 +67,5 @@
     <string name="later">Później</string>
     <string name="gpu_turbo">Turbo GPU</string>
     <string name="gpu_turbo_auto">Automatyczne</string>
+    <string name="hud_layout">Przesuń interfejs gry</string>
 </resources>

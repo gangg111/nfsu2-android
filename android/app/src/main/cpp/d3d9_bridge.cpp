@@ -22,6 +22,8 @@ extern "C" void dxvkAndroidSetWindow(ANativeWindow* window);
 extern "C" HWND dxvkAndroidGetWindowHandle();
 extern "C" void dxvkAndroidSetRenderSize(uint32_t width,uint32_t height);
 void setD3D9RenderSize(unsigned width,unsigned height){dxvkAndroidSetRenderSize(width,height);}
+extern "C" void dxvkAndroidWindowResized(uint32_t width,uint32_t height,uint32_t renderWidth,uint32_t renderHeight);
+void setD3D9WindowResized(unsigned width,unsigned height,unsigned renderWidth,unsigned renderHeight){dxvkAndroidWindowResized(width,height,renderWidth,renderHeight);}
 #ifndef __ANDROID__
 extern "C" ANativeWindow* dxvkCreateTestWindow();
 extern "C" void dxvkDestroyTestWindow(ANativeWindow* window);

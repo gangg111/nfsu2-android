@@ -68,4 +68,5 @@
     <string name="later">나중에</string>
     <string name="gpu_turbo">GPU 터보</string>
     <string name="gpu_turbo_auto">자동</string>
+    <string name="hud_layout">게임 HUD 이동</string>
 </resources>

@@ -86,6 +86,56 @@ static void widescreen_hud(float* x, float* y) {
     }
 }
 
+/* The player's HUD layout (the overlay's "Game HUD" editor). The port walks the HUD_* front-end
+ * packages once a frame and sorts their elements into four corner zones (0 top left, 1 top right,
+ * 2 bottom left, 3 bottom right) by where each element and its children are drawn; an element across
+ * the middle is split into its children. The renderer builds every object's matrix from its own
+ * position at the HUD hook (esi = the object's data, children inherit the parent's matrix), so moving
+ * a zone's top elements there moves everything drawn inside them. Zone moves are in 640x480 units:
+ * without the mod's table the left zones go to the left edge and the right ones to the right edge of
+ * a wide screen, plus the player's own offsets. */
+#define ZONE_SLOTS 1024u
+static uint32_t s_zone_key[ZONE_SLOTS], s_zone_gen[ZONE_SLOTS], s_zone_generation = 1;
+static uint8_t s_zone_value[ZONE_SLOTS];
+static float s_zone_user[4][2];
+
+static unsigned zone_slot(uint32_t key) { return (key * 2654435761u >> 22) & (ZONE_SLOTS - 1u); }
+void nfs_hud_zones_reset(void) { if (++s_zone_generation == 0) { memset(s_zone_gen, 0, sizeof s_zone_gen); s_zone_generation = 1; } }
+void nfs_hud_zones_add(uint32_t data, int zone) {
+    unsigned i = zone_slot(data), n;
+    for (n = 0; n < ZONE_SLOTS; n++, i = (i + 1) & (ZONE_SLOTS - 1u))
+        if (s_zone_gen[i] != s_zone_generation || s_zone_key[i] == data) {
+            s_zone_gen[i] = s_zone_generation; s_zone_key[i] = data; s_zone_value[i] = (uint8_t)zone; return;
+        }
+}
+int nfs_hud_zone_of(uint32_t data) {
+    unsigned i = zone_slot(data), n;
+    for (n = 0; n < ZONE_SLOTS && s_zone_gen[i] == s_zone_generation; n++, i = (i + 1) & (ZONE_SLOTS - 1u))
+        if (s_zone_key[i] == data) return s_zone_value[i];
+    return -1;
+}
+void nfs_hud_set_zone_offsets(const float* dxdy) { memcpy(s_zone_user, dxdy, sizeof s_zone_user); }
+void nfs_hud_zone_delta(int zone, float* dx, float* dy) {
+    float edge = s_enabled && !s_hud_count && s_aspect > 4.0f / 3.0f ? s_hud_offset : 0.0f;
+    *dx = *dy = 0.0f;
+    if (zone < 0 || zone > 3) return;
+    *dx = ((zone & 1) ? edge : -edge) + s_zone_user[zone][0];
+    *dy = s_zone_user[zone][1];
+}
+static void move_zone_element(uint32_t data, uint32_t vx, uint32_t vy) {
+    int zone = nfs_hud_zone_of(data);
+    float dx, dy;
+    if (zone < 0) return;
+    nfs_hud_zone_delta(zone, &dx, &dy);
+    if (vx) wrf(vx, rdf(vx) + dx);
+    if (vy) wrf(vy, rdf(vy) + dy);
+}
+
+/* Diagnostics: which front-end objects pass the HUD hooks (site 0 HudHook, 1 HudHook2, 2 BlipsHook),
+ * with the position they are drawn at; set by the port's diagnostic build. */
+void (*nfs_hud_probe)(int site, uint32_t data, float x, float y);
+void (*nfs_hud_draw)(uint32_t cache);
+
 static void adjust_mem_pair(uint32_t vx, uint32_t vy) {
     float x = rdf(vx), y = rdf(vy);
     widescreen_hud(&x, &y);
@@ -96,14 +146,16 @@ static void adjust_mem_pair(uint32_t vx, uint32_t vy) {
  * SPEED2.EXE build, chosen at lift and compile time with NFSU2_EXE_BUILD:
  * the documented build (default, README "Tested Game Build") or f4bb0d99
  * (R36S port, PR #683), whose code sits at other addresses. */
-enum { HUD_A0, HUD_74A, HUD_84, HUD_94, HUD_74B, HUD_1A0, HUD_GLOBAL, MIRROR_R1, MIRROR_L1, MIRROR_L2, MIRROR_R2, BORDER_38, BORDER_48, BORDER_2C, BORDER_3C, RADAR_W30, RADAR_W40, RADAR_H44, RADAR_H54, HUD_HOOK, BLIPS_HOOK, HUD_HOOK2, STOP_SIGN, FMV_QUAD, FOV_SCALE, FOV_CONST1, FOV_CONST2, FOV_CONST3, FRAME_TIME, FE_Y1, FE_Y2, FE_Y3, FE_Y4, FE_Y5, FE_Y6, SITE_COUNT };
+enum { HUD_A0, HUD_74A, HUD_84, HUD_94, HUD_74B, HUD_1A0, HUD_GLOBAL, MIRROR_R1, MIRROR_L1, MIRROR_L2, MIRROR_R2, BORDER_38, BORDER_48, BORDER_2C, BORDER_3C, RADAR_W30, RADAR_W40, RADAR_H44, RADAR_H54, HUD_HOOK, BLIPS_HOOK, HUD_HOOK2, STOP_SIGN, FMV_QUAD, FOV_SCALE, FOV_CONST1, FOV_CONST2, FOV_CONST3, FRAME_TIME, FE_Y1, FE_Y2, FE_Y3, FE_Y4, FE_Y5, FE_Y6, DRAW_CACHE, SITE_COUNT };
 static const uint32_t k_sites[SITE_COUNT] = {
 #if defined(NFSU2_EXE_F4BB0D99)
     0x0051B05Fu, 0x0053655Cu, 0x0053672Du, 0x0053695Du, 0x00536CA5u, 0x0050B099u, 0x0048B5D4u, 0x005CBDCDu, 0x005CBDDDu, 0x005CBDEDu, 0x005CBDFDu, 0x005CBBC9u, 0x005CBBD9u, 0x005CBB5Du, 0x005CBB75u, 0x005C6F3Eu, 0x005C6F4Eu, 0x005C6F56u, 0x005C6F66u, 0x0051AE28u, 0x0051D2E5u, 0x004C6589u, 0x00504D5Fu, 0x005366C2u, 0x005C7C34u, 0x005C7CBEu, 0x005C7CD0u, 0x005C7CF5u, 0x005D2962u,
     0, 0, 0, 0, 0, 0,   /* Vert+ sites not located in this build */
+    0,                  /* kept FE geometry draw, not located in this build */
 #else
     0x0051B3CFu, 0x005368CCu, 0x00536A9Du, 0x00536CCDu, 0x00537015u, 0x0050B4F9u, 0x0048B644u, 0x005CC0FDu, 0x005CC10Du, 0x005CC11Du, 0x005CC12Du, 0x005CBEF9u, 0x005CBF09u, 0x005CBE8Du, 0x005CBEA5u, 0x005C726Eu, 0x005C727Eu, 0x005C7286u, 0x005C7296u, 0x0051B198u, 0x0051D655u, 0x004C6759u, 0x0050516Fu, 0x00536A32u, 0x005C7F64u, 0x005C7FEEu, 0x005C8000u, 0x005C8025u, 0x005D2C12u,
     0x0050DD6Fu, 0x0050DD9Fu, 0x005C5093u, 0x005C50E7u, 0x005C5160u, 0x005C51DCu,
+    0x0051A5D6u,
 #endif
 };
 #if defined(NFSU2_EXE_F4BB0D99)
@@ -246,7 +298,7 @@ void recomp_hook(uint32_t va) {
 #endif
     int site = 0;
     while (site < SITE_COUNT && k_sites[site] != va) ++site;
-    if (!s_enabled && site != FRAME_TIME) return;
+    if (!s_enabled && site != FRAME_TIME && site != DRAW_CACHE) return;
     { static int trace = -1; static uint32_t seen[SITE_COUNT]; static int count;
       if (trace < 0) trace = getenv("NFSU2_WS_TRACE") != NULL;   /* first hit of each site */
       if (trace) { int k; for (k = 0; k < count && seen[k] != va; ++k) ;
@@ -254,6 +306,8 @@ void recomp_hook(uint32_t va) {
     switch (site) {
     /* HUD anchors: `mov [esp+N], 320.0` -> fHudPosX (pattern offsets 4/7). */
     case HUD_A0: set_esp_float(0xA0, s_hud_pos_x); break;
+    /* 0x51A5D0 draws an FE object's kept geometry (ecx = the cache): the port moves HUD pieces here. */
+    case DRAW_CACHE: if (nfs_hud_draw) nfs_hud_draw(g_ecx); break;
     case HUD_74A: set_esp_float(0x74, s_hud_pos_x); break;
     case HUD_84: set_esp_float(0x84, s_hud_pos_x); break;
     case HUD_94: set_esp_float(0x94, s_hud_pos_x); break;
@@ -276,13 +330,19 @@ void recomp_hook(uint32_t va) {
     case RADAR_H44: set_esp_float(0x44, s_height * 2.0f); break;
     case RADAR_H54: set_esp_float(0x54, s_height * 2.0f); break;
     /* HudHook: the element position just stored from ecx/edx. */
-    case HUD_HOOK: adjust_mem_pair(g_esp + 0x60, g_esp + 0x64); break;
+    case HUD_HOOK: adjust_mem_pair(g_esp + 0x60, g_esp + 0x64); move_zone_element(g_esi, g_esp + 0x60, g_esp + 0x64);
+        if (nfs_hud_probe) nfs_hud_probe(0, g_esi, rdf(g_esp + 0x60), rdf(g_esp + 0x64));
+        break;
     /* BlipsHook: radar blips, before `mov [edx], ecx`. */
-    case BLIPS_HOOK: adjust_mem_pair(g_ebx + 0x1C, g_ebx + 0x20); g_ecx = MEM32(g_ebx + 0x1C); break;
+    case BLIPS_HOOK: adjust_mem_pair(g_ebx + 0x1C, g_ebx + 0x20); g_ecx = MEM32(g_ebx + 0x1C);
+        if (nfs_hud_probe) nfs_hud_probe(2, g_ebx, rdf(g_ebx + 0x1C), rdf(g_ebx + 0x20));
+        break;
     /* HudHook2: ecx = adjusted X of [esi+1C]/[esi+20]. */
     case HUD_HOOK2: {
         float x, y; uint32_t v = g_ecx; memcpy(&x, &v, 4); y = rdf(g_esi + 0x20);
-        widescreen_hud(&x, &y); memcpy(&v, &x, 4); g_ecx = v;
+        widescreen_hud(&x, &y);
+        memcpy(&v, &x, 4); g_ecx = v;
+        if (nfs_hud_probe) nfs_hud_probe(1, g_esi, x, y);
         break;
     }
     /* StopSignHook: [esi] was ST0 + [edx]; make it ST0 + adjusted [edx]. */

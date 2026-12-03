@@ -342,7 +342,17 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
     const char* value=env->GetStringUTFChars(language,nullptr);if(!value)return;
     setGuestLanguage(value);env->ReleaseStringUTFChars(language,value);
 }
-extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeResolution(JNIEnv*,jclass,jint width,jint height){setGuestResolution(unsigned(width),unsigned(height));}
+// The window's size from its view: ANativeWindow_getWidth gives the buffer size after
+// ANativeWindow_setBuffersGeometry (test 30: 1638x1476 buffers on a 2184x1968 screen made a resize
+// every frame).
+static std::atomic<uint32_t> viewWidth{0},viewHeight{0};
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeWindowSize(JNIEnv*,jclass,jint width,jint height){
+    viewWidth=uint32_t(width);viewHeight=uint32_t(height);
+}
+static bool windowSize(unsigned& width,unsigned& height){
+    width=viewWidth.load();height=viewHeight.load();return width&&height;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeResolution(JNIEnv*,jclass,jint width,jint height,jint percent){setGuestResolution(unsigned(width),unsigned(height),int(percent));}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeFrameLimit(JNIEnv*,jclass,jint cap){setGuestFrameLimit(unsigned(cap));}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGpuTurbo(JNIEnv*,jclass,jboolean automatic){setGuestGpuTurbo(automatic==JNI_TRUE);}
 // Frame generation (lsfg_bridge.cpp, libnfs_lsfg.so): the player's Lossless.dll is read before the
@@ -379,6 +389,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeMinimapTop(JNIEnv*,jclass,jboolean top){nfs_widescreen_set_minimap_offset(top==JNI_TRUE?-230.0f:0.0f);}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeHudTargets(JNIEnv* env,jclass,jfloatArray out){
     float values[21];guestHudTargets(values);env->SetFloatArrayRegion(out,0,21,values);}
+// The game HUD editor: the four zones' boxes (out[16]) and the HUD package of the current mode.
+extern "C" JNIEXPORT jstring JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeHudLayout(JNIEnv* env,jclass,jfloatArray out){
+    float values[16];std::string mode;guestHudLayout(values,mode);env->SetFloatArrayRegion(out,0,16,values);return env->NewStringUTF(mode.c_str());}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeSetHudOffsets(JNIEnv* env,jclass,jfloatArray values){
+    float dxdy[8]={};if(env->GetArrayLength(values)>=8)env->GetFloatArrayRegion(values,0,8,dxdy);setGuestHudOffsets(dxdy);}
 static bool compatCpuTextures=false;static unsigned compatBackBuffers=2;
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeBackBuffers(JNIEnv*,jclass,jint count){
     compatBackBuffers=unsigned(count);setD3D9Compatibility(compatCpuTextures,compatBackBuffers);
@@ -446,16 +461,23 @@ void android_main(android_app* app) {
             if (!host.renderer.device&&!d3d9RequestsSurface()&&!(customVulkanDriver&&host.guestAttempted)) {
                 checkGameData();
                 if(customVulkanDriver){
-                    setGuestDisplaySize(unsigned(ANativeWindow_getWidth(app->window)),unsigned(ANativeWindow_getHeight(app->window)));
+                    unsigned width,height;
+                    if(!windowSize(width,height)){width=unsigned(ANativeWindow_getWidth(app->window));height=unsigned(ANativeWindow_getHeight(app->window));}
+                    setGuestDisplaySize(width,height);
                 }else{
                     host.renderer.start(app->window);
-                    setGuestDisplaySize(host.renderer.extent.width,host.renderer.extent.height);
+                    unsigned width,height;
+                    if(!windowSize(width,height)){width=host.renderer.extent.width;height=host.renderer.extent.height;}
+                    setGuestDisplaySize(width,height);
                 }
                 if (!host.guestAttempted) {
                     host.guestAttempted = true;
                     host.guestWorker.start(std::string(kGameRoot) + "/SPEED2.EXE");
                 }
             }
+            // A foldable folded or unfolded: the same window with another size.
+            unsigned viewW,viewH;
+            if(host.guestAttempted&&windowSize(viewW,viewH))guestDisplayResized(viewW,viewH);
             auto status=host.guestWorker.status();
             if(status!=host.guestStatus){
                 host.guestStatus=status;

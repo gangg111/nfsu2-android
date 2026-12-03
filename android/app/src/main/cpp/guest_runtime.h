@@ -9,6 +9,8 @@ void requestGuestRuntimeStop();
 bool guestQuitRequested();
 void setGuestPaused(bool paused);
 void setGuestDisplaySize(unsigned width,unsigned height);
+// The window changed its size while the game runs: a new render size and the game's own mode change.
+void guestDisplayResized(unsigned width,unsigned height);
 void setGuestKey(unsigned scan,bool down);
 void clearGuestInput();
 bool guestDrivingControls();
@@ -30,7 +32,8 @@ void setGuestPointer(float x,float y,int phase);
 /** Posts WM_CHAR messages (the game's text fields read those); 8 is backspace. */
 void typeGuestText(const std::vector<uint32_t>& characters);
 void setGuestLanguage(const char* language);
-void setGuestResolution(unsigned width,unsigned height);
+// percent: share of the window's size the render takes (0 = 720 lines), fitted to the window once it is known.
+void setGuestResolution(unsigned width,unsigned height,int percent=-1);
 void setGuestFrameLimit(unsigned framesPerSecond);
 /** Automatic GPU turbo (gpu_turbo.h) on, or never; from the overlay. */
 void setGuestGpuTurbo(bool automatic);
@@ -39,5 +42,11 @@ unsigned guestPresentedFrames();
 /** HUD elements for the touch overlay: [visible, x0, y0, x1, y1] for the minimap, the engage icon and the
  *  SMS envelope, in 640x480 units from the screen centre after the widescreen move. */
 void guestHudTargets(float out[21]);   // then [20]: the player's transmission, 1 manual, 0 automatic, -1 not read
+/** The player's HUD layout (the overlay's game HUD editor): the four corner zones' current boxes as
+ *  [x0, y0, x1, y1] in 640x480 units from the screen centre (NaN for a zone with nothing drawn), and the
+ *  HUD package of the game mode (HUD_SingleRace, HUD_Drag...), empty outside driving. */
+void guestHudLayout(float out[16],std::string& mode);
+/** The player's move of each zone, dx,dy pairs in 640x480 units (widescreen.c). */
+void setGuestHudOffsets(const float dxdy[8]);
 /** The most recent intervals between presented frames (microseconds, oldest first); returns how many. */
 unsigned guestFrameIntervals(uint32_t* out,unsigned capacity);

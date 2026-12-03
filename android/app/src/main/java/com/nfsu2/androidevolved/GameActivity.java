@@ -142,6 +142,7 @@ public final class GameActivity extends NativeActivity {
             if(!foreground||touchControls==null)return;
             touchControls.setGameMode(nativeDrivingControls());
             nativeHudTargets(hudTargets);touchControls.setHudTargets(hudTargets);   // minimap, engage icon and SMS envelope, from the game
+            updateHudLayout();
             // The game's text field closed (name confirmed, screen left): put the keyboard away too.
             boolean field=nativeTextFieldActive();
             if(textFieldActive&&!field)hideTyping();
@@ -159,7 +160,10 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeTypeChars(int[] codes);
     private static native void nativePointer(float x, float y, int phase);
     private static native void nativeLanguage(String language);
-    private static native void nativeResolution(int width, int height);
+    // percent: the share of the game window's size (0 = 720 lines); the port fits the size to the window.
+    private static native void nativeResolution(int width, int height, int percent);
+    // The window's real size: the native window reports the buffer size once DXVK sets it.
+    private static native void nativeWindowSize(int width, int height);
     private static native void nativeFrameLimit(int framesPerSecond);
     private static native boolean nativeFrameGenerationPrepare(String losslessDll);
     private static native void nativeFrameGeneration(int multiplier,boolean performance,int flowPercent);
@@ -218,6 +222,39 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeGamepadDevices(int[] ids);
     private static native void nativeMinimapTop(boolean top);
     private static native void nativeHudTargets(float[] out);
+    // The game HUD editor (RacingControlsView, widescreen.c): the four corner zones' boxes and the HUD
+    // package of the current game mode, and the player's move of each zone. One layout per screen shape
+    // (folded: wider than 4:3, unfolded) and mode (HUD_SingleRace, HUD_Drag, HUD_Drift...).
+    private static native String nativeHudLayout(float[] out);
+    private static native void nativeSetHudOffsets(float[] dxdy);
+    private final float[] hudBoxes=new float[16],hudOffsets=new float[8],hudSent=new float[8];
+    private String hudMode="",hudKey="";
+    private void updateHudLayout(){
+        float[] applied=hudSent.clone();
+        hudMode=nativeHudLayout(hudBoxes);
+        if(!hudMode.isEmpty()&&!touchControls.isHudEditing()&&touchControls.getWidth()>0){
+            String key="hud."+(touchControls.getWidth()>=touchControls.getHeight()*4f/3?"wide":"tall")+"."+hudMode;
+            if(!key.equals(hudKey)){hudKey=key;loadHudOffsets();}
+        }
+        touchControls.setHudLayout(hudBoxes,applied);
+    }
+    private void loadHudOffsets(){
+        android.content.SharedPreferences prefs=getSharedPreferences("touch_layouts_v1",MODE_PRIVATE);
+        for(int i=0;i<8;i++)hudOffsets[i]=prefs.getFloat(hudKey+"."+i,0);
+        sendHudOffsets();
+    }
+    private void sendHudOffsets(){System.arraycopy(hudOffsets,0,hudSent,0,8);nativeSetHudOffsets(hudSent);}
+    private void startHudEditing(){
+        touchControls.startHudEditing(hudOffsets,new RacingControlsView.HudEditor(){
+            @Override public void moved(float[] offsets){System.arraycopy(offsets,0,hudOffsets,0,8);sendHudOffsets();}
+            @Override public void done(boolean save){
+                if(!save){loadHudOffsets();return;}
+                android.content.SharedPreferences.Editor edit=getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit();
+                for(int i=0;i<8;i++)edit.putFloat(hudKey+"."+i,hudOffsets[i]);
+                edit.apply();
+            }
+        });
+    }
     private final float[] hudTargets=new float[21];
     private static native void nativeBackBuffers(int count);
     private static native void nativeCpuTextures(boolean enabled);
@@ -303,6 +340,9 @@ public final class GameActivity extends NativeActivity {
         GameMenu.Screen screen=new GameMenu.Screen(getString(R.string.options_title));
         if(!touchControls.isEditing())
             screen.add(getString(R.string.edit_layout)).activate=()->{menu.close();touchControls.startEditing();};
+        // Only while driving: the game draws its HUD only then.
+        if(!touchControls.isEditing()&&touchControls.isRacing()&&!hudMode.isEmpty()&&!hudKey.isEmpty())
+            screen.add(getString(R.string.hud_layout)).activate=()->{menu.close();startHudEditing();};
         GameMenu.Item style=screen.add(getString(R.string.style_title));
         style.value=()->styleNames[indexOf(styles,touchControls.style())];
         style.left=()->touchControls.setStyle(styles[(indexOf(styles,touchControls.style())+2)%3]);
@@ -458,6 +498,10 @@ public final class GameActivity extends NativeActivity {
         super.onCreate(saved);
         // NativeActivity asks for adjustResize; the keyboard must slide over the game, not shrink it.
         getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        getWindow().getDecorView().addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left > 0 && bottom - top > 0 && (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop))
+                nativeWindowSize(right - left, bottom - top);
+        });
         inputManager=(android.hardware.input.InputManager)getSystemService(INPUT_SERVICE);
         tiltSensors=(android.hardware.SensorManager)getSystemService(SENSOR_SERVICE);
         tiltSensor=tiltSensors==null?null:tiltSensors.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER);
@@ -478,7 +522,9 @@ public final class GameActivity extends NativeActivity {
         DisplayMetrics metrics = new DisplayMetrics(); getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
         int[] size = GameOptions.renderSize(this, Math.max(metrics.widthPixels, metrics.heightPixels),
                 Math.min(metrics.widthPixels, metrics.heightPixels));
-        nativeResolution(launch.getIntExtra("renderWidth", size[0]), launch.getIntExtra("renderHeight", size[1]));
+        String resolution = GameOptions.get(this, GameOptions.RESOLUTION);
+        nativeResolution(launch.getIntExtra("renderWidth", size[0]), launch.getIntExtra("renderHeight", size[1]),
+                resolution.equals("720") ? 0 : Integer.parseInt(resolution));
         String language = launch.getStringExtra("language");
         nativeLanguage(language != null ? language : GameOptions.language(this));
         nativeFrameLimit(launch.getIntExtra("frameCap", Integer.parseInt(GameOptions.get(this, GameOptions.FPS))));
