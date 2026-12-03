@@ -211,4 +211,30 @@ replace("src/dxvk/dxvk_context.cpp", '''  void DxvkContext::updateFramebuffer() 
 
   void DxvkContext::updateFramebuffer() {
     if (m_flags.test(DxvkContextFlag::GpDirtyFramebuffer)) {''')
+# A constant range set to the values it already holds changes nothing, but marked the
+# whole constant buffer dirty, so the next draw uploaded it again. D3DX BeginPass sets
+# every constant of the pass, and NFSU2 begins hundreds of passes per race frame.
+replace("src/d3d9/d3d9_device.cpp", '''    if constexpr (ConstantType != D3D9ConstantType::Bool) {
+      uint32_t maxCount = ConstantType == D3D9ConstantType::Float''', '''    if constexpr (ConstantType != D3D9ConstantType::Bool) {
+      auto unchanged = [&] (auto& set) {
+        if constexpr (ConstantType == D3D9ConstantType::Float) {
+          if (!m_d3d9Options.d3d9FloatEmulation)
+            return std::memcmp(set.fConsts[StartRegister].data, pConstantData, Count * sizeof(Vector4)) == 0;
+          for (UINT i = 0; i < Count; i++) {
+            Vector4 value = replaceNaN(pConstantData + (i * 4));
+            if (std::memcmp(set.fConsts[StartRegister + i].data, value.data, sizeof(Vector4)) != 0)
+              return false;
+          }
+          return true;
+        }
+        else
+          return std::memcmp(set.iConsts[StartRegister].data, pConstantData, Count * sizeof(Vector4i)) == 0;
+      };
+      if (ProgramType == DxsoProgramTypes::VertexShader ? unchanged(m_state.vsConsts) : unchanged(m_state.psConsts))
+        return D3D_OK;
+    }
+
+    if constexpr (ConstantType != D3D9ConstantType::Bool) {
+      uint32_t maxCount = ConstantType == D3D9ConstantType::Float''')
+
 (args.output / "ANDROID_PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n", encoding="ascii")

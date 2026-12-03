@@ -32,7 +32,7 @@ final class TelemetryView extends View {
     private final List<File> cpuZones = new ArrayList<>(), gpuZones = new ArrayList<>();
     private final PowerManager power;
     private int lastFrames = -1; private long lastTime;
-    private float fps = -1, cpu = Float.NaN, gpu = Float.NaN, battery = Float.NaN;
+    private float fps = -1, shownFps = -1, cpu = Float.NaN, gpu = Float.NaN, battery = Float.NaN;
     private int thermalStatus;
     static final int OFF = 0, FPS = 1, TEMPERATURES = 2, FULL = 3;   // how much is shown
     private int level = FULL;
@@ -96,13 +96,18 @@ final class TelemetryView extends View {
     }
 
     interface Intervals { int fill(int[] out); }
-    /** Called about every 250 ms with the game's presented-frame count and its latest frame intervals. */
-    void sample(int presentedFrames, Intervals source) {
+    private int lastShown = -1;
+    /** Called about every 250 ms with the game's presented-frame count, the frames the frame generator
+     *  put on the screen (its own and generated, 0 while it is off) and the game's latest frame intervals. */
+    void sample(int presentedFrames, int shownFrames, Intervals source) {
         long now = android.os.SystemClock.elapsedRealtime();
         intervalCount = source.fill(intervals);
         if (lastFrames >= 0 && now - lastTime < 500) { invalidate(); return; }   // the rest every half second
-        if (lastFrames >= 0 && now > lastTime) fps = (presentedFrames - lastFrames) * 1000f / (now - lastTime);
-        lastFrames = presentedFrames; lastTime = now;
+        if (lastFrames >= 0 && now > lastTime) {
+            fps = (presentedFrames - lastFrames) * 1000f / (now - lastTime);
+            shownFps = lastShown >= 0 ? (shownFrames - lastShown) * 1000f / (now - lastTime) : -1;
+        }
+        lastFrames = presentedFrames; lastShown = shownFrames; lastTime = now;
         if (level < TEMPERATURES) { invalidate(); return; }   // FPS only: no sensors to read
         cpu = hottest(cpuZones); gpu = hottest(gpuZones);
         Intent state = getContext().registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
@@ -151,7 +156,11 @@ final class TelemetryView extends View {
         // A narrow box of short lines (one long line covered half the screen): frame rate first, then
         // the temperatures, the GPU's clock and load, and the battery.
         List<Line> lines = new ArrayList<>();
-        Line rate = new Line().add(fps < 0 ? "-- FPS" : Math.round(fps) + " FPS", LIME);
+        // With frame generation on: what reaches the screen first, then the game's own frames and the
+        // generated ones (shown only while the generator really adds frames).
+        boolean generating = fps > 0 && shownFps > fps * 1.2f;
+        Line rate = new Line().add(fps < 0 ? "-- FPS" : Math.round(generating ? shownFps : fps) + " FPS", LIME);
+        if (generating) rate.add("real " + Math.round(fps), WHITE).add("FG +" + Math.round(shownFps - fps), WHITE);
         float low = onePercentLow();
         if (low > 0) rate.add("1% " + Math.round(low), fps > 0 && low < fps * .6f ? WARM : WHITE);
         float worst = worstFrameMs();

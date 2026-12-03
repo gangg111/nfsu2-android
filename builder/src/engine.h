@@ -25,6 +25,7 @@ struct BuildOptions {
     std::wstring sourceRepo, sourceRef;  // the port's git repository and the commit to build
     std::wstring iconPath;               // the player's own launcher icon (PNG), empty for the port's
     bool diagnostics = false;            // diagnostic build: extra logging, game.log in Download/NFSU2
+    std::wstring losslessDll;            // the player's own Lossless.dll for the frame generator, empty for none
 };
 
 struct EngineSnapshot {

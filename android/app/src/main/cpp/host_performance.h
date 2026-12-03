@@ -66,7 +66,13 @@ class FrameWorkHint {
     Session* session_=nullptr;
     bool tried_=false;
 public:
+    // Off: with the session the render thread's 4.47 GHz core stayed at 1.40 GHz in 26 of 32 slow
+    // frames although each frame ran 30 ms against a 16.7 ms target (game.log, test 12, Galaxy Z
+    // Fold7); on the same phone an ADPF session also held the GPU at its lowest clock in the Mario
+    // Wonder port. The render thread now keeps its core busy itself (spinWait, guest_runtime.cpp).
+    static constexpr bool enabled=false;
     void reportFrame(int64_t workNanoseconds,int64_t targetNanoseconds){
+        if(!enabled)return;
         if(!tried_){
             tried_=true;
             void* library=dlopen("libandroid.so",RTLD_NOW|RTLD_LOCAL);

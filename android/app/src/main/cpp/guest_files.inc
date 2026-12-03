@@ -57,12 +57,18 @@ void readFile(){
     // guest memory a few seconds after start or while streaming the world).
     if(arg(3))write32(arg(3),0);
     auto* target=static_cast<uint8_t*>(ptr(arg(1),arg(2)));uint32_t total=0;off_t start=::lseek(file->second,0,SEEK_CUR);
+#ifdef NFS_DIAGNOSTICS
+    auto readBegan=std::chrono::steady_clock::now();
+#endif
     while(total<arg(2)){
         ssize_t count=::read(file->second,target+total,arg(2)-total);
         if(count<0){if(errno==EINTR)continue;lastError=fileError();ret(0,5);return;}
         if(!count)break;
         total+=uint32_t(count);
     }
+#ifdef NFS_DIAGNOSTICS
+    frameCost.read+=std::chrono::steady_clock::now()-readBegan;++frameCost.reads;frameCost.readBytes+=total;
+#endif
     // Reads that stop before the end of the file, for crash reports where the game
     // then walked data it did not get (MW intro cinematics on a Moto g54, U2 0x5811C0).
     // Reading past the end, which the games do all the time, is not logged.

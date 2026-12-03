@@ -161,6 +161,57 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeLanguage(String language);
     private static native void nativeResolution(int width, int height);
     private static native void nativeFrameLimit(int framesPerSecond);
+    private static native boolean nativeFrameGenerationPrepare(String losslessDll);
+    private static native void nativeFrameGeneration(int multiplier,boolean performance,int flowPercent);
+    private static native int nativeFrameGenerationShown();
+    private static native void nativeGpuTurbo(boolean automatic);
+    // GPU turbo (gpu_turbo.h): the GPU at its top clock while frames come late, back to the governor after.
+    private boolean gpuTurbo=true;
+
+    // Frame generation (Lossless Scaling's LSFG, lsfg_bridge.cpp): the player copies their own Lossless.dll
+    // into the game folder. N frames out per game frame, so the game is held at the screen's rate / N for
+    // even pacing; off gives the FPS limit back.
+    private boolean frameGenerationReady;
+    private int frameGeneration=1;
+    private boolean frameGenerationPerformance;
+    private int frameGenerationFlow=100;   // flow scale, %: the size LSFG measures motion at (lower: lighter)
+    private int screenRefresh=60;
+    private void applyFrameGeneration(){
+        nativeFrameGeneration(frameGenerationReady?frameGeneration:1,frameGenerationPerformance,frameGenerationFlow);
+        nativeFrameLimit(frameGenerationReady&&frameGeneration>1?Math.max(20,screenRefresh/frameGeneration)
+                :Integer.parseInt(GameOptions.get(this,GameOptions.FPS)));
+    }
+    /** The owner's private build carries Lossless.dll in its assets (build.gradle, nfsLosslessDll): copied
+     *  once into the app's own files, kept while its size matches. A missing file in other builds. */
+    private java.io.File bundledLosslessDll(){
+        java.io.File copy=new java.io.File(getFilesDir(),"Lossless.dll");
+        try(android.content.res.AssetFileDescriptor asset=getAssets().openFd("lossless/Lossless.dll")){
+            if(copy.isFile()&&copy.length()==asset.getLength())return copy;
+        }catch(java.io.IOException uncompressedOnly){/* compressed asset: no length, copy below */}
+        try(java.io.InputStream in=getAssets().open("lossless/Lossless.dll");
+            java.io.OutputStream out=new java.io.FileOutputStream(copy)){
+            byte[] buffer=new byte[1<<16];int read;
+            while((read=in.read(buffer))>0)out.write(buffer,0,read);
+        }catch(java.io.IOException noAsset){copy.delete();}
+        return copy;
+    }
+    /** A new process for settings the game reads only at start: the launch intent from a fresh task, then
+     *  this process ends (the game's memory and driver state cannot be reset in place). */
+    private void restartGame(){
+        Intent again=getPackageManager().getLaunchIntentForPackage(getPackageName());
+        if(again==null)return;
+        again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        startActivity(again);
+        finishAffinity();
+        Runtime.getRuntime().exit(0);
+    }
+    private static int indexOfInt(int[] values,int value){for(int i=0;i<values.length;i++)if(values[i]==value)return i;return 0;}
+    private void setFrameGeneration(int multiplier,boolean performance){
+        frameGeneration=multiplier;frameGenerationPerformance=performance;
+        getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putInt("framegen.multiplier",multiplier)
+                .putBoolean("framegen.performance",performance).putInt("framegen.flow",frameGenerationFlow).apply();
+        applyFrameGeneration();
+    }
     private static native void nativeWidescreen(boolean enabled);
     private static native void nativeOnlineServer(String host);
     private static native void nativeGamepadConnected(boolean connected);
@@ -179,7 +230,7 @@ public final class GameActivity extends NativeActivity {
     private final Runnable telemetrySample = new Runnable() {
         @Override public void run() {
             if(telemetry==null||telemetry.getVisibility()!=android.view.View.VISIBLE||!foreground)return;
-            telemetry.sample(nativePresentedFrames(),GameActivity::nativeFrameIntervals);
+            telemetry.sample(nativePresentedFrames(),frameGenerationReady?nativeFrameGenerationShown():0,GameActivity::nativeFrameIntervals);
             telemetry.setAlpha(touchControls!=null&&touchControls.isEditing()?0:1);   // the editor's toolbar sits there
             telemetry.postDelayed(this,250);
         }
@@ -217,7 +268,35 @@ public final class GameActivity extends NativeActivity {
      * The controls' options, in the game's menu style. Every change applies at once, like the game's own
      * option screens; closing recalibrates tilt, so the phone is held as for playing when Back is pressed.
      */
-    private void openOptions(){
+    // The overlay's language, chosen in its options: "" follows the phone. Each is named in itself; zh is
+    // Traditional (Taiwan), like the game's Chinese. The game's own text keeps its language.
+    private static final String[][] OVERLAY_LANGUAGES={{"",null},{"en","English"},{"pl","Polski"},{"es","Español"},
+        {"fr","Français"},{"de","Deutsch"},{"it","Italiano"},{"nl","Nederlands"},{"sv","Svenska"},{"da","Dansk"},
+        {"ja","日本語"},{"ko","한국어"},{"zh-TW","繁體中文"},{"th","ไทย"}};
+    private String overlayLanguage="";
+    private android.content.res.Resources overlayResources;
+    /** Every overlay text comes through here (getString of this activity and of its views), so a chosen
+     *  language takes effect at once, without restarting the game. */
+    @Override public android.content.res.Resources getResources(){
+        if(overlayLanguage.isEmpty())return super.getResources();
+        if(overlayResources==null){
+            android.content.res.Configuration config=new android.content.res.Configuration(super.getResources().getConfiguration());
+            config.setLocale(java.util.Locale.forLanguageTag(overlayLanguage));
+            overlayResources=createConfigurationContext(config).getResources();
+        }
+        return overlayResources;
+    }
+    private int overlayLanguageIndex(){
+        for(int i=0;i<OVERLAY_LANGUAGES.length;i++)if(OVERLAY_LANGUAGES[i][0].equals(overlayLanguage))return i;
+        return 0;
+    }
+    private void setOverlayLanguage(int index){
+        overlayLanguage=OVERLAY_LANGUAGES[index][0];overlayResources=null;
+        getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putString("overlay.language",overlayLanguage).apply();
+        menu.replace(optionsScreen());touchControls.invalidate();
+    }
+    private void openOptions(){menu.open(optionsScreen(),this::updateTiltSensor);}
+    private GameMenu.Screen optionsScreen(){
         String[] styles={"classic","xbox","playstation"};
         String[] styleNames={getString(R.string.style_classic_short),"Xbox","PlayStation"};
         GameOptions.Option fps=GameOptions.find(GameOptions.FPS);
@@ -228,6 +307,10 @@ public final class GameActivity extends NativeActivity {
         style.value=()->styleNames[indexOf(styles,touchControls.style())];
         style.left=()->touchControls.setStyle(styles[(indexOf(styles,touchControls.style())+2)%3]);
         style.right=()->touchControls.setStyle(styles[(indexOf(styles,touchControls.style())+1)%3]);
+        GameMenu.Item language=screen.add(getString(R.string.language));
+        language.value=()->{String name=OVERLAY_LANGUAGES[overlayLanguageIndex()][1];return name!=null?name:getString(R.string.language_system);};
+        language.left=()->setOverlayLanguage((overlayLanguageIndex()+OVERLAY_LANGUAGES.length-1)%OVERLAY_LANGUAGES.length);
+        language.right=()->setOverlayLanguage((overlayLanguageIndex()+1)%OVERLAY_LANGUAGES.length);
         if(tiltSensor!=null){
             GameMenu.Item tilt=screen.add(getString(R.string.option_tilt));
             tilt.value=()->getString(tiltEnabled?R.string.yes:R.string.no);
@@ -243,7 +326,41 @@ public final class GameActivity extends NativeActivity {
         GameMenu.Item visibility=screen.add(getString(R.string.controls_opacity));
         visibility.amount=()->(touchControls.opacity()-.2f)/.8f;
         visibility.setAmount=v->touchControls.setOpacity(.2f+.8f*Math.max(0,Math.min(1,v)));
+        // Render resolution: the game takes it at start, so a change asks to restart (frame generation works
+        // at this size too, so a lower one lightens both).
+        GameOptions.Option resolution=GameOptions.find(GameOptions.RESOLUTION);
+        GameMenu.Item size=screen.add(getString(R.string.render_resolution));
+        size.value=()->{String v=GameOptions.get(this,GameOptions.RESOLUTION);return v.equals("720")?"720p":v+"%";};
+        Runnable[] resize=new Runnable[2];
+        for(int d=0;d<2;d++){int by=d==0?resolution.values.length-1:1;resize[d]=()->{
+            String value=resolution.values[(indexOf(resolution.values,GameOptions.get(this,GameOptions.RESOLUTION))+by)%resolution.values.length];
+            GameOptions.set(this,GameOptions.RESOLUTION,value);
+            menu.ask(getString(R.string.render_resolution_restart),new String[]{getString(R.string.restart),getString(R.string.later)},1,
+                    b->{if(b==0)restartGame();});};}
+        size.left=resize[0];size.right=resize[1];
+        GameMenu.Item generation=screen.add(getString(R.string.frame_generation));
+        generation.value=()->!frameGenerationReady?getString(R.string.frame_generation_missing)
+                :frameGeneration<=1?getString(R.string.telemetry_off):frameGeneration+"×";
+        if(frameGenerationReady){
+            generation.left=()->setFrameGeneration(frameGeneration<=1?3:frameGeneration-1,frameGenerationPerformance);
+            generation.right=()->setFrameGeneration(frameGeneration>=3?1:frameGeneration+1,frameGenerationPerformance);
+        }
+        GameMenu.Item lighter=screen.add(getString(R.string.frame_generation_performance));
+        lighter.visible=()->frameGenerationReady&&frameGeneration>1;
+        lighter.value=()->getString(frameGenerationPerformance?R.string.yes:R.string.no);
+        lighter.left=lighter.right=()->setFrameGeneration(frameGeneration,!frameGenerationPerformance);
+        GameMenu.Item flow=screen.add(getString(R.string.frame_generation_flow));
+        int[] flows={100,75,50};
+        flow.visible=()->frameGenerationReady&&frameGeneration>1;
+        flow.value=()->frameGenerationFlow+"%";
+        flow.left=()->{frameGenerationFlow=flows[(indexOfInt(flows,frameGenerationFlow)+flows.length-1)%flows.length];setFrameGeneration(frameGeneration,frameGenerationPerformance);};
+        flow.right=()->{frameGenerationFlow=flows[(indexOfInt(flows,frameGenerationFlow)+1)%flows.length];setFrameGeneration(frameGeneration,frameGenerationPerformance);};
+        GameMenu.Item turbo=screen.add(getString(R.string.gpu_turbo));
+        turbo.value=()->getString(gpuTurbo?R.string.gpu_turbo_auto:R.string.telemetry_off);
+        turbo.left=turbo.right=()->{gpuTurbo=!gpuTurbo;nativeGpuTurbo(gpuTurbo);
+            getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putBoolean("gputurbo.auto",gpuTurbo).apply();};
         GameMenu.Item frames=screen.add(getString(R.string.option_fps));
+        frames.visible=()->!(frameGenerationReady&&frameGeneration>1);   // held at the screen's rate / N then
         frames.value=()->{String v=GameOptions.get(this,GameOptions.FPS);return v.equals("0")?getString(R.string.fps_unlimited):v+" FPS";};
         Runnable[] step=new Runnable[2];
         for(int d=0;d<2;d++){int by=d==0?fps.values.length-1:1;step[d]=()->{
@@ -272,7 +389,7 @@ public final class GameActivity extends NativeActivity {
                 new String[]{getString(R.string.exit),getString(R.string.cancel)},1,b->{if(b==0){menu.close();finish();}});
         screen.buttons=new String[]{getString(R.string.back)};
         screen.pressed=b->menu.close();
-        menu.open(screen,this::updateTiltSensor);
+        return screen;
     }
     private void promptLayoutName(){
         GameMenu.prompt(this,getString(touchControls.isRacing()?R.string.layout_save_driving:R.string.layout_save_menu),
@@ -345,6 +462,7 @@ public final class GameActivity extends NativeActivity {
         android.content.SharedPreferences options=getSharedPreferences("touch_layouts_v1",MODE_PRIVATE);
         tiltEnabled=options.getBoolean("tilt.enabled",false);tiltInvert=options.getBoolean("tilt.invert",false);
         tiltSensitivity=options.getFloat("tilt.sensitivity",1);
+        overlayLanguage=options.getString("overlay.language","");
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         android.view.Display display=getWindowManager().getDefaultDisplay();
         android.view.Display.Mode current=display.getMode();float refresh=60;
@@ -362,6 +480,17 @@ public final class GameActivity extends NativeActivity {
         String language = launch.getStringExtra("language");
         nativeLanguage(language != null ? language : GameOptions.language(this));
         nativeFrameLimit(launch.getIntExtra("frameCap", Integer.parseInt(GameOptions.get(this, GameOptions.FPS))));
+        // Before the game makes its Vulkan device: the shared images need extensions on it.
+        screenRefresh=Math.round(Math.min(120,refresh));
+        java.io.File losslessDll=new java.io.File(android.os.Environment.getExternalStorageDirectory(),"nfsu2/Lossless.dll");
+        if(!losslessDll.isFile())losslessDll=bundledLosslessDll();
+        frameGenerationReady=losslessDll.isFile()&&nativeFrameGenerationPrepare(losslessDll.getPath());
+        frameGeneration=options.getInt("framegen.multiplier",1);
+        frameGenerationPerformance=options.getBoolean("framegen.performance",false);
+        frameGenerationFlow=options.getInt("framegen.flow",100);
+        gpuTurbo=options.getBoolean("gputurbo.auto",true);
+        nativeGpuTurbo(gpuTurbo);
+        if(frameGenerationReady&&frameGeneration>1)applyFrameGeneration();
         nativeWidescreen(launch.getBooleanExtra("widescreen", GameOptions.get(this, GameOptions.WIDESCREEN).equals("on")));
         String server = launch.getStringExtra("onlineServer");
         nativeOnlineServer(GameOptions.validServer(server) ? server : GameOptions.onlineServer(this));

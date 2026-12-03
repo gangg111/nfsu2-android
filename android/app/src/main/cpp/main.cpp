@@ -344,6 +344,20 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
 }
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeResolution(JNIEnv*,jclass,jint width,jint height){setGuestResolution(unsigned(width),unsigned(height));}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeFrameLimit(JNIEnv*,jclass,jint cap){setGuestFrameLimit(unsigned(cap));}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGpuTurbo(JNIEnv*,jclass,jboolean automatic){setGuestGpuTurbo(automatic==JNI_TRUE);}
+// Frame generation (lsfg_bridge.cpp, libnfs_lsfg.so): the player's Lossless.dll is read before the
+// game makes its Vulkan device; the multiplier then changes from the overlay at any time.
+extern "C" bool nfsLsfgPrepare(const char* dllPath);
+extern "C" void nfsLsfgSetMultiplier(int multiplier,bool performance,int flowPercent);
+extern "C" uint32_t nfsLsfgShownFrames();
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeFrameGenerationShown(JNIEnv*,jclass){return jint(nfsLsfgShownFrames());}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeFrameGenerationPrepare(JNIEnv* env,jclass,jstring dll){
+    const char* path=env->GetStringUTFChars(dll,nullptr);if(!path)return JNI_FALSE;
+    bool ok=nfsLsfgPrepare(path);env->ReleaseStringUTFChars(dll,path);return ok?JNI_TRUE:JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeFrameGeneration(JNIEnv*,jclass,jint multiplier,jboolean performance,jint flowPercent){
+    nfsLsfgSetMultiplier(int(multiplier),performance==JNI_TRUE,int(flowPercent));
+}
 extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativePresentedFrames(JNIEnv*,jclass){return jint(guestPresentedFrames());}
 extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeFrameIntervals(JNIEnv* env,jclass,jintArray out){
     uint32_t values[256];unsigned count=guestFrameIntervals(values,std::min<unsigned>(256u,unsigned(env->GetArrayLength(out))));

@@ -53,6 +53,18 @@
     <string name="editor_size">Rozmiar</string>
     <string name="editor_visible">Widoczny</string>
     <string name="editor_pixels">Piksele</string>
+    <string name="language">Język</string>
+    <string name="language_system">Język telefonu</string>
     <string name="editor_reset">Przywróć</string>
     <string name="editor_options">Opcje</string>
+    <string name="frame_generation">Generator klatek</string>
+    <string name="frame_generation_missing">Brak Lossless.dll</string>
+    <string name="frame_generation_performance">Tryb wydajności</string>
+    <string name="frame_generation_flow">Skala przepływu</string>
+    <string name="render_resolution">Rozdzielczość</string>
+    <string name="render_resolution_restart">Nowa rozdzielczość zadziała po ponownym uruchomieniu gry.\nPostęp od ostatniego zapisu przepadnie. Uruchomić ponownie teraz?</string>
+    <string name="restart">Uruchom ponownie</string>
+    <string name="later">Później</string>
+    <string name="gpu_turbo">Turbo GPU</string>
+    <string name="gpu_turbo_auto">Automatyczne</string>
 </resources>

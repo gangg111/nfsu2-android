@@ -164,14 +164,25 @@ void fileTimeToSystemTime(){
     std::memcpy(ptr(output,16),fields,16);lastError=0;ret(1,2);
 }
 void systemInfo() {uint32_t out=arg(0);std::memset(ptr(out,36),0,36);write32(out+4,4096);write32(out+8,0x10000);write32(out+12,0x7ffeffff);write32(out+16,1);write32(out+20,1);write32(out+24,586);write32(out+28,65536);uint16_t level=6;std::memcpy(ptr(out+32,2),&level,2);ret(0,1);}
+// Sleep(0)/SleepEx(0): as on Windows, the rest of the time slice goes to a thread waiting for the
+// machine. It returned at once before, so a guest thread polling a flag with Sleep(0) kept the
+// machine for its whole slice while the thread it waited for (often the render thread) queued.
+// The render thread gives it up only after holding it 1 ms, so a Sleep(0) once a frame costs nothing.
+void yieldSlice(){
+    checkGuestProgress();
+    if(!machine.hasWaiters())return;
+    if(!renderThread)yieldGuestMachine();
+    else if(std::chrono::steady_clock::now()-machine.acquired>=std::chrono::milliseconds(1))renderHandover();
+}
 void sleepShim() {
     uint32_t ms=arg(0);if(ms==UINT32_MAX)throw GuestStop("Infinite Sleep requires guest scheduler");
     WaitScope scope("Sleep",ms);
+    if(!ms)yieldSlice();
     while(ms){checkGuestProgress();auto chunk=std::min(ms,50u);yieldGuestMachine(chunk);ms-=chunk;}
     ret(0,1);
 }
 void sleepEx(){
-    uint32_t ms=arg(0);if(!ms){checkGuestProgress();ret(0,2);return;}
+    uint32_t ms=arg(0);if(!ms){yieldSlice();ret(0,2);return;}
     while(ms){checkGuestProgress();auto chunk=std::min(ms,50u);yieldGuestMachine(chunk);if(ms!=UINT32_MAX)ms-=chunk;}
     ret(0,2);
 }

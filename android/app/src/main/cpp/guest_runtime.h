@@ -32,6 +32,8 @@ void typeGuestText(const std::vector<uint32_t>& characters);
 void setGuestLanguage(const char* language);
 void setGuestResolution(unsigned width,unsigned height);
 void setGuestFrameLimit(unsigned framesPerSecond);
+/** Automatic GPU turbo (gpu_turbo.h) on, or never; from the overlay. */
+void setGuestGpuTurbo(bool automatic);
 /** Frames the game has presented so far (the overlay's FPS counter takes differences). */
 unsigned guestPresentedFrames();
 /** HUD elements for the touch overlay: [visible, x0, y0, x1, y1] for the minimap, the engage icon and the

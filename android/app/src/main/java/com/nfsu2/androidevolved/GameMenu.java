@@ -94,6 +94,11 @@ final class GameMenu extends View {
         this.screen = screen; this.onClose = onClose; row = 0; scroll = 0; pressedButton = -1;
         invalidate();
     }
+    /** The same screen rebuilt (texts in another language): the selected row, scroll and close action stay. */
+    void replace(Screen screen) {
+        this.screen = screen; row = Math.min(row, Math.max(0, screen.items.size() - 1));
+        invalidate();
+    }
     /** A question with its buttons (the last one is the safe answer); over the open screen if any. */
     void ask(String message, String[] buttons, int selected, IntConsumer chosen) {
         dialogText = message; dialogButtons = buttons; dialogSelected = selected; dialogChosen = chosen; dialogLayout = null;

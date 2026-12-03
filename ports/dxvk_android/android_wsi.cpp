@@ -46,8 +46,13 @@ HMONITOR monitor(){return reinterpret_cast<HMONITOR>(uintptr_t{1});}
 std::atomic<PFN_vkGetInstanceProcAddr> instanceProcAddr{nullptr};
 }
 extern "C" void dxvkAndroidSetInstanceProcAddr(PFN_vkGetInstanceProcAddr entry){instanceProcAddr=entry;}
+// The in-game frame generator (android/app/src/main/cpp/lsfg_bridge.cpp) wraps the driver when the
+// player's Lossless.dll was read; weak, so a DXVK built without it talks to the driver alone.
+extern "C" PFN_vkGetInstanceProcAddr nfsLsfgWrap(PFN_vkGetInstanceProcAddr driver) __attribute__((weak));
 extern "C" PFN_vkGetInstanceProcAddr dxvkAndroidGetInstanceProcAddr(){
-    auto entry=instanceProcAddr.load();return entry?entry:vkGetInstanceProcAddr;
+    auto entry=instanceProcAddr.load();
+    PFN_vkGetInstanceProcAddr driver=entry?entry:vkGetInstanceProcAddr;
+    return nfsLsfgWrap?nfsLsfgWrap(driver):driver;
 }
 extern "C" void dxvkAndroidSetRenderSize(uint32_t width,uint32_t height){std::lock_guard<std::mutex> guard(windowMutex);renderWidth=width;renderHeight=height;
 #ifdef __ANDROID__

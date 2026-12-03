@@ -1,5 +1,6 @@
 #include "game_log.h"
 #include "host_performance.h"
+#include "gpu_turbo.h"
 #include <initializer_list>
 #include <set>
 #include <condition_variable>
@@ -40,6 +41,11 @@
 #endif
 extern "C" {
 #include "recomp_types.h"
+#include "guest_trace.h"
+#ifdef NFS_DIAGNOSTICS
+#include "thread_sched_stats.h"
+#include <sched.h>
+#endif
 #include "pe_format.h"
 #include "nfs_runtime.h"
 
@@ -66,6 +72,7 @@ namespace {
 std::atomic<uint32_t> displayWidth{1280},displayHeight{720};
 std::atomic<uint32_t> renderWidth{0},renderHeight{0};
 std::atomic<unsigned> frameLimit{0};
+GpuTurbo gpuTurbo;   // automatic Adreno turbo from the frame intervals (gpu_turbo.h)
 std::atomic<uint32_t> presentedFrames{0};  // frames the game presented, for the on-screen telemetry
 // The last 256 intervals between presented frames in microseconds, for the telemetry's frame-time graph
 // (written by the render thread, read by the UI thread: each slot is atomic, a torn read is harmless).
@@ -113,10 +120,17 @@ std::unique_ptr<GuestHeaps> heaps;
 // ring too late, and the mixer replayed stale data ("the sound loops"). The
 // same starvation made the Windows build stutter until native32 got a ticket
 // lock. Here every unlock hands the machine to the longest waiter.
+//
+// A thread with spinWait set (the render thread) polls for its turn for up to 2 ms before
+// sleeping. The CPU governor sets a core's clock from how busy it is: the render thread slept
+// about a third of each frame waiting for the machine, so the 4.47 GHz core it ran on stayed at
+// 1.40 GHz while the thread needed 19-23 ms of CPU a frame (game.log, test 12, Galaxy Z Fold7).
+thread_local bool spinWait=false;
 class MachineMutex {
     std::mutex m_;
     std::condition_variable cv_;
     uint64_t next_=0,serving_=0;
+    std::atomic<uint64_t> servingNow_{0};   // serving_, readable without m_ while spinning
     std::thread::id owner_{};
     unsigned depth_=0;
 public:
@@ -125,6 +139,17 @@ public:
         std::unique_lock<std::mutex> l(m_);
         if(owner_==me){++depth_;return;}
         const uint64_t ticket=next_++;
+        if(spinWait&&serving_!=ticket){
+            l.unlock();
+            auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
+            for(unsigned spins=0;servingNow_.load(std::memory_order_acquire)!=ticket;++spins){
+#if defined(__aarch64__)
+                asm volatile("yield");
+#endif
+                if((spins&255u)==0&&std::chrono::steady_clock::now()>=until)break;
+            }
+            l.lock();
+        }
         cv_.wait(l,[&]{return serving_==ticket;});
         owner_=me;depth_=1;acquired=std::chrono::steady_clock::now();
     }
@@ -145,7 +170,7 @@ public:
         {
             std::lock_guard<std::mutex> l(m_);
             if(--depth_)return;
-            owner_={};++serving_;
+            owner_={};++serving_;servingNow_.store(serving_,std::memory_order_release);
             if(next_==serving_)return;          // nobody waiting
         }
         cv_.notify_all();
@@ -235,18 +260,60 @@ void startStallWatch(){
         }
     }).detach();});
 }
-void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_point deadline={}) {
-    if(!machineLease||!machineLease->owns_lock())throw GuestStop("Guest scheduler ownership missing");
-    {auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;}
-    State saved;saved.save();machineLease->unlock();
-    if(deadline!=std::chrono::steady_clock::time_point{})std::this_thread::sleep_until(deadline);
-    else if(milliseconds)std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));else std::this_thread::yield();
-    machineLease->lock();saved.load();
-}
 thread_local bool renderThread=false;
 // Render-thread slice handovers and the time spent getting the machine back.
 uint64_t renderYields=0;std::chrono::nanoseconds renderWait{};
-void checkGuestProgress() {
+// Where one frame's time went, for the frames that miss the display ("Frame spike" lines in game.log):
+// render-thread handovers to the other guest threads, guest file reads (any thread: one guest thread
+// holds the machine at a time, so a read blocks the frame too), D3D9 calls (sampled estimate) and Present.
+// otherHold*: how long the other guest threads held the machine while the render thread waited for it,
+// the longest hold with its thread and the guest function it handed the machine back from.
+struct FrameCost{std::chrono::nanoseconds wait{},read{},bridge{},present{},paced{},otherHold{},otherHoldMax{};uint64_t readBytes=0;
+    unsigned yields=0,reads=0,otherHolds=0;uint32_t otherHoldThread=0,otherHoldFunc=0;};
+FrameCost frameCost;
+// The render thread handed the machine over and waits to get it back (not the pacer's wait). Written by the
+// render thread while it holds the machine, read by whichever thread holds it.
+bool renderWaitsForMachine=false;
+// A lifted loop reaches the hook once per RECOMP_YIELD_EVERY (65536) back edges, which in the
+// streaming and audio threads was 4-5 ms of work: their 500 us slice was never checked while the
+// render thread waited (thread 6 and 8 holds in game.log, test 9). The counter is a plain global
+// (only the machine holder runs lifted code), so another thread starts its countdown near the
+// threshold and reaches the hook every 2048 back edges. The render thread keeps the full count.
+void shortenBackEdgeCountdown(){if(!renderThread&&g_backedges<RECOMP_YIELD_EVERY-2048u)g_backedges=RECOMP_YIELD_EVERY-2048u;}
+// Trace section while this thread holds the guest machine (see guest_trace.h). Opened after each
+// acquisition in yieldGuestMachine and at a guest thread's start; a thread that never yielded has none.
+thread_local bool machineHoldOpen=false;
+void beginMachineHold(){if(guest_trace::on()){ATrace_beginSection(renderThread?"render holds machine":"guest holds machine");machineHoldOpen=true;}}
+void endMachineHold(){if(machineHoldOpen){ATrace_endSection();machineHoldOpen=false;}}
+void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_point deadline={}) {
+    if(!machineLease||!machineLease->owns_lock())throw GuestStop("Guest scheduler ownership missing");
+    {auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;}
+#ifdef NFS_DIAGNOSTICS
+    if(renderWaitsForMachine&&!renderThread){auto held=std::chrono::steady_clock::now()-machine.acquired;
+        frameCost.otherHold+=held;++frameCost.otherHolds;
+        if(held>frameCost.otherHoldMax){frameCost.otherHoldMax=held;frameCost.otherHoldThread=guestThreadId;frameCost.otherHoldFunc=g_cur_func;}}
+#endif
+    State saved;saved.save();endMachineHold();machineLease->unlock();
+    if(deadline!=std::chrono::steady_clock::time_point{}){guest_trace::Scope pace("pacer wait");std::this_thread::sleep_until(deadline);}
+    else if(milliseconds)std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));else std::this_thread::yield();
+    {guest_trace::Scope wait("machine wait");machineLease->lock();}
+    beginMachineHold();saved.load();shortenBackEdgeCountdown();
+}
+// The render thread hands the machine to the threads waiting for it and counts the wait for this frame.
+void renderHandover(){
+    auto before=std::chrono::steady_clock::now();
+    renderWaitsForMachine=true;yieldGuestMachine();renderWaitsForMachine=false;
+    auto waited=std::chrono::steady_clock::now()-before;
+    ++renderYields;renderWait+=waited;frameCost.wait+=waited;++frameCost.yields;
+}
+void checkGuestProgressEvery(unsigned mask);
+void checkGuestProgress(){checkGuestProgressEvery(63u);}
+// Lifted loops call the hook once per 65536 back edges (RECOMP_YIELD_EVERY), so one more
+// in 64 of those calls was 4M back edges between clock reads: a streaming thread kept the
+// machine 4-5 ms past its 500 us slice while the render thread waited (game.log, December
+// 2026). From a back edge the slice is checked on every call.
+void checkGuestProgressBackEdge(){checkGuestProgressEvery(0u);}
+void checkGuestProgressEvery(unsigned mask) {
     while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
     if(stopRequested.load())throw GuestStop("Guest execution cancelled");
     // Imports and lifted back edges can reach this hook many times per frame.
@@ -263,15 +330,15 @@ void checkGuestProgress() {
     // deadline left the incoming thread an expired slice, so it handed the
     // machine straight back after a few checkpoints (ping-pong).
     static unsigned checkpoints=0;
-    if((++checkpoints&63u)==0){
+    if((++checkpoints&mask)==0){
         auto now=std::chrono::steady_clock::now();
         if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
         auto slice=renderThread?std::chrono::microseconds(3000):std::chrono::microseconds(500);
         if(now-machine.acquired>=slice&&machine.hasWaiters()){
-            yieldGuestMachine();
-            if(renderThread){++renderYields;renderWait+=std::chrono::steady_clock::now()-now;}
+            if(renderThread)renderHandover();else yieldGuestMachine();
         }
     }
+    shortenBackEdgeCountdown();
     if(!guestThreadFault.empty())throw GuestStop(guestThreadFault);
 }
 constexpr uint32_t importBase = 0x7f000000u;
@@ -402,7 +469,9 @@ extern "C" struct D3dxNativeProfile{
     unsigned long long commits,emptyCommits,statesVisited,inputsScanned,constsScanned;
 } d3dx_native_profile;
 namespace bridge_profile {
-bool enabled(){static const bool on=access("/sdcard/nfsu2/bridge_profile",F_OK)==0;if(on)d3dx_native_profile.enabled=1;return on;}
+// Also from the game's folder in Downloads, where a file manager can create the flag without adb.
+bool enabled(){static const bool on=access("/sdcard/nfsu2/bridge_profile",F_OK)==0||access("/sdcard/Download/NFSU2/bridge_profile",F_OK)==0;
+    if(on)d3dx_native_profile.enabled=1;return on;}
 struct Entry{uint64_t calls=0,ns=0;};
 Entry entries[8192];
 uint64_t workNs=0,maxWorkNs=0;
@@ -444,7 +513,14 @@ void d3dDispatch(){
     const bool profiling=bridge_profile::enabled(),sampled=(++bridgeCalls&63u)==0;
     bool timed=profiling||sampled||token==0x7e002110u;
     std::chrono::steady_clock::time_point bridgeStart;if(timed)bridgeStart=std::chrono::steady_clock::now();uint32_t result;
-    try{result=dispatchGuestD3D9(token,args,&count);}catch(...){
+    // Trace sections for the D3DX effect calls and Present (the ~15k D3D9 state and draw calls a frame are left out).
+    const char* traceName=nullptr;
+    if(guest_trace::on()){if(token==0x7e002110u)traceName="Present";
+        else if(token-0x7d801000u<0x1000u){uint32_t slot=(token-0x7d801000u)/16;
+            traceName=slot==66?"fx BeginPass":slot==67?"fx CommitChanges":slot==65?"fx Begin":slot==68?"fx EndPass":slot==69?"fx End":"fx other";}}
+    try{if(traceName)ATrace_beginSection(traceName);
+        try{result=dispatchGuestD3D9(token,args,&count);}catch(...){if(traceName)ATrace_endSection();throw;}
+        if(traceName)ATrace_endSection();}catch(...){
         NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSU2","D3D9 guest caller=%08x stack=%08x token=%08x self=%08x",g_cur_func,g_esp,token,args[0]);throw;}
     // Per method (kind*256+method), to name the calls that block the frame.
     static std::array<std::chrono::nanoseconds,4096> methodTime{};
@@ -452,7 +528,7 @@ void d3dDispatch(){
         if(profiling){auto& entry=bridge_profile::entries[bridge_profile::index(token)];++entry.calls;
             entry.ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count());}
         if(token==0x7e002110u||sampled){auto weighted=token==0x7e002110u?spent:spent*64;bridgeTime+=weighted;
-            if(token==0x7e002110u)presentTime+=spent;methodTime[((token-0x7e000000u)/16u)&4095u]+=weighted;}}
+            if(token==0x7e002110u){presentTime+=spent;frameCost.present+=spent;}frameCost.bridge+=weighted;methodTime[((token-0x7e000000u)/16u)&4095u]+=weighted;}}
     if(token==0x7e002110u){nfs_widescreen_apply_frame_rate();advanceDeferredPointer();lastPresentMs=steadyMs();startStallWatch();}
     if(token==0x7e002110u&&result==0){
         presentedFrames.fetch_add(1,std::memory_order_relaxed);
@@ -461,22 +537,54 @@ void d3dDispatch(){
          if(lastPresent.time_since_epoch().count()){
              auto us=std::chrono::duration_cast<std::chrono::microseconds>(at-lastPresent).count();
              uint32_t slot=frameIntervalNext.fetch_add(1,std::memory_order_relaxed);
-             frameIntervals[slot%frameIntervals.size()].store(uint32_t(std::min<long long>(us,0xffffffffll)),std::memory_order_relaxed);}
+             frameIntervals[slot%frameIntervals.size()].store(uint32_t(std::min<long long>(us,0xffffffffll)),std::memory_order_relaxed);
+             gpuTurbo.frame(us,frameLimit.load(std::memory_order_relaxed));}
          lastPresent=at;}
         static FramePacer pacer;
         auto now=std::chrono::steady_clock::now();
         // Work since the frame began, without the pacer's wait, for the system's frame hints.
         static FrameWorkHint frameHint;static std::chrono::steady_clock::time_point frameBegan=now;
+        [[maybe_unused]] static long long overshootUs=0;   // how late the pacer's wait before this frame gave the machine back
         {unsigned limit=frameLimit.load(std::memory_order_relaxed);
          auto work=std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count();
          frameHint.reportFrame(work,1000000000ll/(limit?limit:60));
-         if(profiling){bridge_profile::workNs+=uint64_t(work);bridge_profile::maxWorkNs=std::max<uint64_t>(bridge_profile::maxWorkNs,uint64_t(work));}}
+         if(profiling){bridge_profile::workNs+=uint64_t(work);bridge_profile::maxWorkNs=std::max<uint64_t>(bridge_profile::maxWorkNs,uint64_t(work));}
+#ifdef NFS_DIAGNOSTICS   // the "Frame spike" lines: diagnostic builds only
+         // A frame more than 1.8 periods after the one before missed the display: log where its time went.
+         int64_t interval=frameIntervalNext.load(std::memory_order_relaxed)?int64_t(frameIntervals[(frameIntervalNext.load(std::memory_order_relaxed)-1)%frameIntervals.size()].load(std::memory_order_relaxed)):0;
+         int64_t periodUs=1000000/(limit?limit:60);
+         static auto lastSpikeLog=now;static unsigned spikesHeld=0;
+         static ThreadSchedStats schedStats;schedStats.sample();   // CPU and run-queue time of every thread since the last frame
+         if(interval>periodUs*9/5){
+             if(now-lastSpikeLog>=std::chrono::milliseconds(200)){
+                 auto readSys=[](const char* path){char text[32]={};int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return -1L;
+                     ssize_t n=::read(fd,text,sizeof text-1);close(fd);return n>0?std::strtol(text,nullptr,10):-1L;};
+                 long clock=readSys("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"),busy=readSys("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
+                 auto ms=[](std::chrono::nanoseconds t){return double(t.count())/1e6;};
+                 NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Frame spike: %.1f ms after the last (period %.1f): pacer wait %.1f ms (%.1f ms late), "
+                     "work %.1f ms = D3D9 ~%.1f (present %.1f) + handovers %u waiting %.1f (other threads held it %u times %.1f ms, "
+                     "longest %.1f ms thread %u at %08x) + file reads %u %.1f ms %llu KB; GPU %ld MHz %ld%%%s",
+                     interval/1e3,periodUs/1e3,ms(frameCost.paced),overshootUs/1e3,work/1e6,ms(frameCost.bridge),ms(frameCost.present),
+                     frameCost.yields,ms(frameCost.wait),frameCost.otherHolds,ms(frameCost.otherHold),ms(frameCost.otherHoldMax),
+                     frameCost.otherHoldThread,frameCost.otherHoldFunc,frameCost.reads,ms(frameCost.read),(unsigned long long)(frameCost.readBytes>>10),
+                     clock>0?clock/1000000:-1,busy,spikesHeld?" (more spikes since the last line)":"");
+                 {int cpu=sched_getcpu();char path[80];std::snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq",cpu);
+                  long khz=cpu>=0?readSys(path):-1;
+                  // Per thread "CPU/waiting for a core" in ms over this frame, busiest first.
+                  NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Frame spike threads (render on CPU %d at %ld MHz): %s",cpu,khz>0?khz/1000:-1,schedStats.busiest(12).c_str());}
+                 lastSpikeLog=now;spikesHeld=0;
+             }else ++spikesHeld;
+         }
+#endif
+         }
+        frameCost=FrameCost{};
         auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
         // The renderer has returned; guest audio/streaming workers can use the
         // machine while this thread waits. Late frames incur no extra delay.
-        renderThread=true;
-        if(deadline>now)yieldGuestMachine(0,deadline);
-        else if(machine.hasWaiters()){auto before=std::chrono::steady_clock::now();yieldGuestMachine();++renderYields;renderWait+=std::chrono::steady_clock::now()-before;}
+        if(!renderThread){renderThread=true;spinWait=true;pthread_setname_np(pthread_self(),"nfs-render");}
+        if(deadline>now){yieldGuestMachine(0,deadline);auto back=std::chrono::steady_clock::now();frameCost.paced=back-now;
+            overshootUs=std::chrono::duration_cast<std::chrono::microseconds>(back-deadline).count();}
+        else{overshootUs=0;if(machine.hasWaiters()){auto before=std::chrono::steady_clock::now();yieldGuestMachine();++renderYields;renderWait+=std::chrono::steady_clock::now()-before;frameCost.paced=std::chrono::steady_clock::now()-before;}}
         frameBegan=std::chrono::steady_clock::now();
         static unsigned frames=0;static auto since=std::chrono::steady_clock::now();
         if(++frames==120){serviceGuestSound();
@@ -1024,7 +1132,7 @@ std::string connectGuestRuntime(const char* executable) {
 #else
         bootDeadline=std::chrono::steady_clock::now()+std::chrono::minutes(5);
 #endif
-        recomp_yield_hook=checkGuestProgress;
+        recomp_yield_hook=checkGuestProgressBackEdge;
         memory=std::make_unique<GuestMemory>();
         hostGameRoot=std::string(executable); hostGameRoot=hostGameRoot.substr(0,hostGameRoot.find_last_of('/'));
         g_mem_base=reinterpret_cast<ptrdiff_t>(memory->base());
@@ -1088,6 +1196,7 @@ void setGuestPaused(bool paused) {
     // paused: in the background the last mixed sound repeated until the app
     // closed. Pause the output with the guest and restart it on resume.
     bool previous=guestPaused.exchange(paused);
+    if(paused)gpuTurbo.release();   // the KGSL property is device-wide and outlives the app
     if(previous!=paused&&soundStream){
         aaudio_result_t status=paused?AAudioStream_requestPause(soundStream):AAudioStream_requestStart(soundStream);
         if(status!=AAUDIO_OK)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFS","Audio %s failed: %d",paused?"pause":"resume",int(status));
@@ -1255,6 +1364,7 @@ unsigned guestFrameIntervals(uint32_t* out,unsigned capacity){
     for(unsigned i=0;i<count;++i)out[i]=frameIntervals[(next-count+i)%frameIntervals.size()].load(std::memory_order_relaxed);
     return count;
 }
+void setGuestGpuTurbo(bool automatic){gpuTurbo.enabled=automatic;}
 void setGuestFrameLimit(unsigned framesPerSecond){
     frameLimit=(framesPerSecond>=30&&framesPerSecond<=240)?framesPerSecond:0;
     // The game paces itself to 1/60 s; let it run at the cap (uncapped: the 120 Hz display).

@@ -25,6 +25,13 @@
 #include "d3dcompiler.h"
 #include "winternl.h"
 #include "wine/list.h"
+#if defined(D3DX_NATIVE) && defined(__ANDROID__) && defined(NFS_DIAGNOSTICS)
+/* Sections for a Perfetto system trace (see guest_trace.h in the port): one check when not tracing. */
+#include <android/trace.h>
+#define FX_TRACE(name, call) do { if (ATrace_isEnabled()) { ATrace_beginSection(name); call; ATrace_endSection(); } else { call; } } while (0)
+#else
+#define FX_TRACE(name, call) do { call; } while (0)
+#endif
 
 /* Constants for special INT/FLOAT conversation */
 #define INT_FLOAT_MULTI 255.0f
@@ -118,6 +125,11 @@ struct d3dx_state
     enum STATE_TYPE type;
     struct d3dx_parameter parameter;
     struct d3dx_parameter *referenced_param;
+#ifdef D3DX_NATIVE
+    /* An ST_FXLC state's expression has been evaluated at least once, so its
+     * value is current unless its inputs changed: see d3dx9_get_param_value_ptr(). */
+    BOOL fxlc_evaluated;
+#endif
 };
 
 struct d3dx_sampler
@@ -1223,11 +1235,36 @@ static HRESULT d3dx9_get_param_value_ptr(struct d3dx_pass *pass, struct d3dx_sta
                 /* We check with the update_version of the pass because the
                  * same preshader might be used by both the vertex and the
                  * pixel shader (that can happen e.g. for sampler states). */
+#ifdef D3DX_NATIVE
+                /* BeginPass (update_all) evaluated every expression again, the 296
+                 * FXLC states of NFSU2's effects included, although the value only
+                 * changes with the inputs: the same test CommitChanges uses. Every
+                 * application of a pass visits its FXLC states and evaluates the
+                 * dirty ones, so a clean one still holds the value of its inputs.
+                 * The state is still set on the device (update_all). */
+                if (update_all && state->fxlc_evaluated
+                        && !is_param_eval_input_dirty(param->param_eval, pass->update_version))
+                {
+                    *param_dirty = TRUE;
+                    return D3D_OK;
+                }
+                if (update_all || is_param_eval_input_dirty(param->param_eval, pass->update_version))
+                {
+                    HRESULT hr;
+
+                    *param_dirty = TRUE;
+                    FX_TRACE("fx expression", hr = d3dx_evaluate_parameter(param->param_eval, param, *param_value));
+                    if (SUCCEEDED(hr))
+                        state->fxlc_evaluated = TRUE;
+                    return hr;
+                }
+#else
                 if (update_all || is_param_eval_input_dirty(param->param_eval, pass->update_version))
                 {
                     *param_dirty = TRUE;
                     return d3dx_evaluate_parameter(param->param_eval, param, *param_value);
                 }
+#endif
                 else
                     return D3D_OK;
             }
@@ -1705,7 +1742,7 @@ static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *p
                     *(IDirect3DVertexShader9 **)param_value)))
                 ERR("Could not set vertex shader, hr %#lx.\n", hr);
             else if (*(IDirect3DVertexShader9 **)param_value)
-                hr = d3dx_set_shader_constants(effect, pass, param, TRUE, update_all || param_dirty);
+                FX_TRACE("fx vs constants", hr = d3dx_set_shader_constants(effect, pass, param, TRUE, update_all || param_dirty));
             return hr;
         case SC_PIXELSHADER:
             TRACE("%s, shader %p.\n", state_table[state->operation].name, *(IDirect3DPixelShader9 **)param_value);
@@ -1714,7 +1751,7 @@ static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *p
                     *(IDirect3DPixelShader9 **)param_value)))
                 ERR("Could not set pixel shader, hr %#lx.\n", hr);
             else if (*(IDirect3DPixelShader9 **)param_value)
-                hr = d3dx_set_shader_constants(effect, pass, param, FALSE, update_all || param_dirty);
+                FX_TRACE("fx ps constants", hr = d3dx_set_shader_constants(effect, pass, param, FALSE, update_all || param_dirty));
             return hr;
         case SC_TRANSFORM:
             TRACE("%s, state %u.\n", state_table[state->operation].name, state->index);

@@ -102,6 +102,22 @@ std::wstring pickPng(HWND owner) {
     return result;
 }
 
+// Lossless.dll from the player's Lossless Scaling, starting in Steam's usual folder for it when present.
+std::wstring pickLosslessDll(HWND owner, const std::wstring& current) {
+    ComPtr<IFileOpenDialog> dialog; std::wstring result;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return result;
+    COMDLG_FILTERSPEC filter{L"Lossless.dll", L"Lossless.dll"};
+    dialog->SetFileTypes(1, &filter);
+    std::wstring start = current.empty() ? L"C:\Program Files (x86)\Steam\steamapps\common\Lossless Scaling" : fs::path(current).parent_path().wstring();
+    ComPtr<IShellItem> folder;
+    if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(&folder)))) dialog->SetFolder(folder.Get());
+    if (SUCCEEDED(dialog->Show(owner))) {
+        ComPtr<IShellItem> item; PWSTR path = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) { result = path; CoTaskMemFree(path); }
+    }
+    return result;
+}
+
 std::wstring pickFolder(HWND owner, const std::wstring& start) {
     ComPtr<IFileOpenDialog> dialog; std::wstring result;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return result;
@@ -167,6 +183,7 @@ public:
 
     void init() {
         gameDir = readSetting(L"game"); workDir = readSetting(L"work"); bundle = readSetting(L"bundle") == L"1"; icon = readSetting(L"icon"); diagnostics = readSetting(L"diagnostics") == L"1";
+        losslessDll = readSetting(L"lossless");
         if (workDir.empty()) workDir = defaultWorkDir();
         recheck();
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
@@ -316,9 +333,10 @@ private:
         } else taskbar->SetProgressState(hwnd, TBPF_NOPROGRESS);
     }
     std::wstring gameDir, workDir, icon;  // icon: the player's PNG, empty for the port's own
+    std::wstring losslessDll;             // the player's Lossless.dll for the frame generator, empty for none
     bool bundle = false, diagnostics = false, reported = false;
     int row = 0;     // selected row (main screen)
-    int button = -1; // hovered bottom button (0 top, 1 bottom)
+    int button = -1; // hovered bottom button (0 top, 1 bottom), 2 the Steam logo
     Dialog dialog;
 
     ComPtr<ID2D1Factory> factory;
@@ -461,8 +479,34 @@ private:
         float x = left + metrics.widthIncludingTrailingWhitespace + 28;
         text(L"v" BUILDER_VERSION, {x, 222, x + 400, 320}, 50, kWhite, DWRITE_TEXT_ALIGNMENT_LEADING);
         std::wstring newer = newerVersion();
-        if (!newer.empty()) text(withValue(T(S::NewVersion), newer), {x + 230, 222, kTitle.r + 380, 320}, 50, kLime, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (!newer.empty()) text(withValue(T(S::NewVersion), newer), {x + 230, 222, kSteam.l - 24, 320}, 50, kLime, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (screen == Main) {
+            bool hot = button == 2 && !dialog.open;
+            steamLogo(kSteam, hot);
+            // What the logo is for, beside it; left out while the newer-version notice needs the room.
+            if (!hasUpdate()) text(T(S::SteamLink), steamLabel(), 50, hot ? kLime : kWhite, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
         fill({92, 336, 1902, 1472}, 24, kPanel);
+    }
+    // Steam's logo drawn as vectors: a round badge with the piston arm, a large bearing up right and
+    // a small one down left. Lime when hovered, like the other controls.
+    void steamLogo(const Rect& r, bool hot) {
+        float cx = (r.l + r.r) / 2, cy = (r.t + r.b) / 2, R = std::min(r.r - r.l, r.b - r.t) / 2;
+        const auto badge = hot ? kLime : kWhite, ink = rgb(23, 26, 33);
+        brush->SetColor(badge);
+        target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), brush.Get());
+        D2D1_POINT_2F big = D2D1::Point2F(cx + 0.27f * R, cy - 0.2f * R), bearing = D2D1::Point2F(cx - 0.33f * R, cy + 0.3f * R);
+        brush->SetColor(ink);
+        // The arm from the small bearing to the big one, then off the badge's lower left edge.
+        target->DrawLine(D2D1::Point2F(cx - 0.95f * R, cy + 0.1f * R), bearing, brush.Get(), 0.16f * R);
+        target->DrawLine(bearing, big, brush.Get(), 0.2f * R);
+        target->FillEllipse(D2D1::Ellipse(big, 0.4f * R, 0.4f * R), brush.Get());
+        target->FillEllipse(D2D1::Ellipse(bearing, 0.2f * R, 0.2f * R), brush.Get());
+        brush->SetColor(badge);
+        target->FillEllipse(D2D1::Ellipse(big, 0.27f * R, 0.27f * R), brush.Get());
+        target->FillEllipse(D2D1::Ellipse(bearing, 0.1f * R, 0.1f * R), brush.Get());
+        brush->SetColor(ink);
+        target->FillEllipse(D2D1::Ellipse(big, 0.17f * R, 0.17f * R), brush.Get());
     }
 
     void profileBox(const std::wstring& label, float size, const std::wstring& right = std::wstring()) {
@@ -504,13 +548,15 @@ private:
         // The README picture (--render <png> readme): nothing of this computer, a first start's state.
         if (cleanPicture) return {{T(S::RowGame), T(S::Choose), false}, {T(S::RowWork), T(S::Choose), false},
                 {T(S::RowData), T(S::No), true}, {T(S::RowKey), T(S::KeyNew), false},
-                {T(S::RowIcon), T(S::IconDefault), false}, {T(S::RowDiagnostics), T(S::No), true}};
+                {T(S::RowIcon), T(S::IconDefault), false}, {T(S::RowDiagnostics), T(S::No), true},
+                {T(S::RowLossless), T(S::Choose), false}};
         return {{T(S::RowGame), game, false, !gameDir.empty() && gameCheck != GameOk},
                 {T(S::RowWork), work, false, diskNeeded < 0 || diskFree < diskNeeded},
                 {T(S::RowData), T(bundle ? S::Yes : S::No), true},
                 {T(S::RowKey), T(keySaved() ? S::KeySaved : S::KeyNew), false},
                 {T(S::RowIcon), icon.empty() ? T(S::IconDefault) : fs::path(icon).filename().wstring(), false},
-                {T(S::RowDiagnostics), T(diagnostics ? S::Yes : S::No), true}};
+                {T(S::RowDiagnostics), T(diagnostics ? S::Yes : S::No), true},
+                {T(S::RowLossless), losslessDll.empty() ? T(S::Choose) : losslessDll, false, !losslessDll.empty() && !fs::exists(losslessDll)}};
     }
 
     void drawMain() {
@@ -648,6 +694,14 @@ private:
                 writeSetting(L"icon", icon);
             });
         }
+        else if (i == 6) {
+            // Like the folder rows: straight to the file picker; once chosen, change it or remove it.
+            auto pick = [this] { auto path = pickLosslessDll(hwnd, losslessDll); if (!path.empty()) { losslessDll = path; writeSetting(L"lossless", losslessDll); } };
+            if (losslessDll.empty()) pick();
+            else openDialog(T(S::AskLossless), {T(S::ButtonFromFile), T(S::ButtonDelete)}, 0, [this, pick](int b) {
+                if (b == 0) pick(); else { losslessDll.clear(); writeSetting(L"lossless", losslessDll); }
+            });
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
     }
     // A copy of the key folder's files into "NFSU2 Android signing key" in a folder the player picks.
@@ -678,7 +732,7 @@ private:
         std::error_code e;
         if (gameDir.empty() || !fs::exists(gameDir + L"\\SPEED2.EXE", e)) { openDialog(T(S::NeedGame), {T(S::ButtonOk)}, 0, nullptr); return; }
         auto go = [this](bool accepted) {
-            BuildOptions options{gameDir, workDir, bundle, accepted, sourceRepo, sourceRef, icon, diagnostics};
+            BuildOptions options{gameDir, workDir, bundle, accepted, sourceRepo, sourceRef, icon, diagnostics, losslessDll};
             screen = Progress; reported = false; button = -1;
             buildStart = stepStart = GetTickCount64(); buildEnd = 0; lastStep = -1;
             engine.start(options);
@@ -687,8 +741,13 @@ private:
             if (sdkReady()) { go(true); return; }
             openDialog(T(S::AskLicense), {T(S::ButtonAccept), T(S::ButtonCancel)}, 0, [go](int b) { if (b == 0) go(true); });
         };
-        if (bundle) openDialog(T(S::AskDataWarning), {T(S::ButtonOk), T(S::ButtonCancel)}, 0, [license](int b) { if (b == 0) license(); });
-        else license();
+        // An APK with the player's game data or Lossless.dll is theirs alone: each one says so before the build.
+        auto lossless = [this, license] {
+            if (losslessDll.empty()) { license(); return; }
+            openDialog(T(S::AskLosslessWarning), {T(S::ButtonOk), T(S::ButtonCancel)}, 0, [license](int b) { if (b == 0) license(); });
+        };
+        if (bundle) openDialog(T(S::AskDataWarning), {T(S::ButtonOk), T(S::ButtonCancel)}, 0, [lossless](int b) { if (b == 0) lossless(); });
+        else lossless();
     }
 
     void report(const EngineSnapshot& s) {
@@ -782,6 +841,13 @@ private:
         return repo + L"/releases";
     }
     static constexpr Rect kTitle = {100, 205, 1500, 320};
+    // The Steam logo in the title bar's right end: Lossless Scaling's store page. The game's frame
+    // generator runs on the player's own copy of Lossless Scaling (its Lossless.dll).
+    static constexpr Rect kSteam = {1784, 216, 1884, 316};
+    static constexpr const wchar_t* kLosslessStorePage = L"https://store.steampowered.com/app/993090/Lossless_Scaling/";
+    static constexpr Rect steamLabel() { return {kSteam.l - 1000, 222, kSteam.l - 24, 320}; }
+    // The logo, and its label when shown, open the store page.
+    bool steamHit(float x, float y) { return screen == Main && (kSteam.hit(x, y) || (!hasUpdate() && steamLabel().hit(x, y))); }
 
     void pressButton(int i) {
         if (screen == Main) { if (i == 0) startBuild(); else askExit(); return; }
@@ -876,6 +942,7 @@ public:
             return false;
         }
         for (const auto& b : kButtons) if (b.hit(x, y)) return true;
+        if (steamHit(x, y)) return true;
         if (hasUpdate() && kTitle.hit(x, y)) return true;
         if (screen == Main)
             for (int i = 0; i < (int)mainRows().size(); ++i) if (rowRect(i, kMainTop).hit(x, y)) return true;
@@ -894,7 +961,9 @@ public:
         }
         int hover = -1;
         for (int i = 0; i < 2; ++i) if (kButtons[i].hit(x, y)) hover = i;
+        if (steamHit(x, y)) hover = 2;
         if (hover != button) { button = hover; InvalidateRect(hwnd, nullptr, FALSE); }
+        if (click && hover == 2) { ShellExecuteW(nullptr, L"open", kLosslessStorePage, nullptr, nullptr, SW_SHOWNORMAL); return; }
         if (click && hover >= 0) { pressButton(hover); return; }
         if (click && hasUpdate() && kTitle.hit(x, y)) { askUpdate(); return; }
         if (screen != Main) return;
@@ -989,7 +1058,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         Engine engine;
         BuildOptions options{argument(argc, argv, L"--game"), argument(argc, argv, L"--work"), flag(argc, argv, L"--bundle"),
                              flag(argc, argv, L"--accept-sdk-license"), repo.empty() ? BUILDER_SOURCE_REPO : repo,
-                             ref.empty() ? BUILDER_SOURCE_REF : ref, argument(argc, argv, L"--icon"), flag(argc, argv, L"--diagnostics")};
+                             ref.empty() ? BUILDER_SOURCE_REF : ref, argument(argc, argv, L"--icon"), flag(argc, argv, L"--diagnostics"),
+                             argument(argc, argv, L"--lossless")};
         engine.start(options);
         EngineSnapshot s;
         do { Sleep(500); s = engine.snapshot(); } while (!s.finished);

@@ -56,4 +56,16 @@
     <string name="editor_pixels">Pixels</string>
     <string name="editor_reset">Reset</string>
     <string name="editor_options">Options</string>
+    <string name="language">Language</string>
+    <string name="language_system">Phone language</string>
+    <string name="frame_generation">Frame generation</string>
+    <string name="frame_generation_missing">No Lossless.dll</string>
+    <string name="frame_generation_performance">Performance mode</string>
+    <string name="frame_generation_flow">Flow scale</string>
+    <string name="render_resolution">Render resolution</string>
+    <string name="render_resolution_restart">The game takes the new resolution when it starts again.\nProgress since the last save will be lost. Restart now?</string>
+    <string name="restart">Restart</string>
+    <string name="later">Later</string>
+    <string name="gpu_turbo">GPU turbo</string>
+    <string name="gpu_turbo_auto">Automatic</string>
 </resources>

@@ -30,6 +30,17 @@ android {
         androidResources { noCompress += ''; ignoreAssetsPattern '!.svn:!.git' }
         defaultConfig { versionNameSuffix '-full' }
     }
+    // -PnfsLosslessDll=<path to Lossless.dll> (the builder's Lossless.dll row) carries the player's own Lossless
+    // Scaling library in the APK (assets/lossless/Lossless.dll) for the frame generator, so it works without
+    // copying the file to the phone. Such an APK is the player's alone: the library is a paid program.
+    if (project.hasProperty('nfsLosslessDll')) {
+        def losslessDir = new File(buildDir, 'lossless-asset')
+        def target = new File(losslessDir, 'lossless')
+        target.mkdirs()
+        java.nio.file.Files.copy(file(project.property('nfsLosslessDll')).toPath(), new File(target, 'Lossless.dll').toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        sourceSets { main { assets.srcDirs += losslessDir } }
+    }
     // Builder (builder/): -PnfsSigning=<file.properties> with storeFile, storePassword, keyAlias
     // and keyPassword signs the release APK with the player's own key, kept in their Documents,
     // so every later build installs as an update. Passwords stay in that file, off the command line.

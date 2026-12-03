@@ -898,6 +898,11 @@ bool Engine::gradle() {
             return fail(T(S::ErrorBundle));
         extra = L" -PnfsBundleData=" + quote(forward(bundle));
     }
+    // The player's own Lossless.dll goes into the APK (the frame generator's shaders come from it).
+    if (!options_.losslessDll.empty()) {
+        if (!exists(options_.losslessDll)) return fail(T(S::ErrorLossless));
+        extra += L" -PnfsLosslessDll=" + quote(forward(options_.losslessDll));
+    }
     std::wstring arguments = L"assembleRelease --no-daemon --console=plain -PnfsSigning=" +
                              quote(forward(tmp_ + L"\\signing\\signing.properties")) + extra +
                              (options_.diagnostics ? L" -PnfsDiagnostics=ON" : L"");
@@ -934,7 +939,8 @@ bool Engine::deliver() {
     std::wstring folder = knownFolder(FOLDERID_Documents) + L"\\NFSU2 Android";
     makeDirs(folder);
     std::wstring name = L"NFSU2-Android-" + (versionName_.empty() ? std::wstring(L"build") : versionName_) +
-                        (options_.bundleData ? L"-full" : L"") + (options_.diagnostics ? L"-diagnostics" : L"") + L".apk";
+                        (options_.bundleData ? L"-full" : L"") + (options_.losslessDll.empty() ? L"" : L"-lsfg") +
+                        (options_.diagnostics ? L"-diagnostics" : L"") + L".apk";
     std::wstring target = folder + L"\\" + name;
     if (!CopyFileW(apkBuilt_.c_str(), (target + L".part").c_str(), FALSE) ||
         !MoveFileExW((target + L".part").c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))

@@ -124,6 +124,7 @@ endif()
 target_compile_definitions(nfsu2_android PRIVATE RECOMP_STRICT_ICALL RECOMP_X87_WINDOW ${EXE_BUILD_DEFS})
 if(NFS_DIAGNOSTICS)
     target_compile_definitions(nfsu2_android PRIVATE NFS_DIAGNOSTICS)
+    target_compile_definitions(d3dx_native PRIVATE NFS_DIAGNOSTICS)   # trace markers in effect.c
 endif()
 if(NFS_HOST_DIVERGENCE)
     target_compile_definitions(nfsu2_android PRIVATE NFS_HOST_DIVERGENCE)
@@ -136,6 +137,29 @@ target_compile_definitions(nfsu2_android PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(nfsu2_android PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -Wno-missing-field-initializers)
 target_link_options(nfsu2_android PRIVATE "-uANativeActivity_onCreate")
 target_link_libraries(nfsu2_android PRIVATE native_app_glue android log vulkan dxvk_android d3dx_native aaudio dl)
+# In-game frame generation: Lossless Scaling's LSFG 3.1 (third_party/lsfg-vk, MIT) wrapped around
+# DXVK's swap chain by lsfg_bridge.cpp, with the shaders read from the player's own Lossless.dll.
+# Its own shared library: volk defines globals named like the Vulkan functions (vkGetInstanceProcAddr
+# and the rest), which in libnfsu2_android would take the place of the driver's for DXVK. Only the
+# nfsLsfg* functions are exported, and it does not link libvulkan (volk opens it).
+set(LSFG_ROOT "${NFS_ROOT}/third_party/lsfg-vk")
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(VOLK_STATIC_DEFINES VK_USE_PLATFORM_ANDROID_KHR CACHE STRING "" FORCE)   # the AHardwareBuffer functions, for framegen too
+add_subdirectory("${LSFG_ROOT}/thirdparty/volk" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-volk" EXCLUDE_FROM_ALL)
+add_subdirectory("${LSFG_ROOT}/thirdparty/dxbc" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-dxbc" EXCLUDE_FROM_ALL)
+add_subdirectory("${LSFG_ROOT}/thirdparty/pe-parse/pe-parser-library" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-pe-parse" EXCLUDE_FROM_ALL)
+add_subdirectory("${LSFG_ROOT}/framegen" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-framegen" EXCLUDE_FROM_ALL)
+file(GLOB LSFG_HOST_SOURCES "${LSFG_ROOT}/src/context.cpp" "${LSFG_ROOT}/src/mini/*.cpp" "${LSFG_ROOT}/src/extract/*.cpp" "${LSFG_ROOT}/src/utils/utils.cpp")
+add_library(nfs_lsfg SHARED lsfg_bridge.cpp ${LSFG_HOST_SOURCES})
+set_target_properties(nfs_lsfg PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_include_directories(nfs_lsfg PRIVATE "${LSFG_ROOT}/include")
+target_compile_definitions(nfs_lsfg PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+target_compile_options(nfs_lsfg PRIVATE -O2 -fexceptions -Wno-deprecated-declarations -Wno-unused-template)
+target_link_libraries(nfs_lsfg PRIVATE pe-parse dxbc lsfg-vk-framegen android log)
+target_link_options(nfs_lsfg PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,-z,max-page-size=16384")
+target_link_libraries(nfsu2_android PRIVATE nfs_lsfg)
 if(NFS_GUEST_LTO)
     target_link_options(nfsu2_android PRIVATE -flto=thin "-Wl,--thinlto-jobs=4"
         "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache")

@@ -1,0 +1,24 @@
+Lossless Scaling Frame Generation, vendored for the in-game frame generator (see android/app/src/main/cpp/lsfg_bridge.cpp).
+
+Source: https://github.com/FrankBarretta/lsfg-vk-android at 3e89e5439a98f55d5acb003d20039426ab24e69c (MIT, LICENSE.md),
+a branch of https://github.com/PancakeTAS/lsfg-vk with Android patches. Taken: framegen/, the swapchain
+wrapper (src/context.cpp, src/mini), shader extraction (src/extract) and src/utils/utils.cpp; the Linux layer,
+its hooks, config file and UI are replaced by lsfg_bridge.cpp.
+
+thirdparty/dxbc: https://github.com/GameNative/dxbc at 78ab59a8aaeb43cd1b0a5e91ba86722433a10b78 (zlib, LICENSE.md); the upstream submodule
+URL (PancakeTAS/dxbc) no longer exists.
+thirdparty/pe-parse: https://github.com/trailofbits/pe-parse at 31ac5966503689d5693cd9fb520bd525a8710e17 (MIT, LICENSE), pe-parser-library only.
+thirdparty/volk: https://github.com/zeux/volk at be3dbd49bf77052665e96b6c7484af855e7e5f67 (MIT).
+
+No shader of Lossless Scaling is here: they are read at run time from the player's own Lossless.dll.
+
+Local changes (NFSU2 port):
+- src/context.cpp: shared frames are 8-bit (R8G8B8A8_UNORM) for SDR and 16-bit float only for HDR, as upstream
+  had it in 92c7f98; the Android branch had them swapped, doubling the bytes copied and read per frame.
+- Android sync files: framegen's Core::Semaphore imports and exports SYNC_FD (ImportSyncFd/ExportSyncFd),
+  its device enables VK_KHR_external_semaphore(_fd) when present, Context::present takes syncOut and
+  LSFG_3_1(P)::presentContextSync returns one sync file per generated frame; src/context.cpp's Android path
+  uses them instead of waitIdle (whose preceding empty queue submit did not wait for the copy), keeps the CPU
+  wait as fallback, chains the next copy in after the last copy out, and no longer waits twice on one semaphore.
+- src/mini/image.cpp: no AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN on the shared buffers (the CPU never reads
+  them; CPU usage can force a linear, uncompressed layout).
