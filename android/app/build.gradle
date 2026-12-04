@@ -11,6 +11,9 @@ android {
         versionName '0.14.17'
         // -PnfsAbi=armeabi-v7a builds the separate 32-bit APK.
         ndk { abiFilters(project.findProperty('nfsAbi') ?: 'arm64-v8a') }
+        // -PnfsGameLanguage=<the game's language name, e.g. German> (the builder's Game language row): the game
+        // starts in that language when the player's copy has it; empty follows the phone's language.
+        resValue 'string', 'nfs_game_language', (project.findProperty('nfsGameLanguage') ?: '').toString()
         // -PnfsHostDivergence=ON: diagnostic build, see NFS_HOST_DIVERGENCE in CMakeLists.txt.
         externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_static',
             "-DNFS_HOST_DIVERGENCE=${project.findProperty('nfsHostDivergence') ?: 'OFF'}",

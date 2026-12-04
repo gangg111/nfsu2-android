@@ -366,6 +366,30 @@ bool Engine::gameExeSupported(const std::wstring& gameDir) {
     return exists(exe) && sha256File(exe) == kGameExeSha256;
 }
 
+std::vector<GameLanguage> gameLanguages(const std::wstring& gameDir) {
+    static const GameLanguage all[] = {
+        {L"English", L"English UK", L"English"}, {L"Español", L"Spanish", L"Spanish"},
+        {L"Français", L"French", L"French"}, {L"Deutsch", L"German", L"German"},
+        {L"Italiano", L"Italian", L"Italian"}, {L"Nederlands", L"Dutch", L"Dutch"},
+        {L"Svenska", L"Swedish", L"Swedish"}, {L"Dansk", L"Danish", L"Danish"},
+        {L"日本語", L"Japanese", L"Japanese"}, {L"한국어", L"Korean", L"Korean"},
+        {L"繁體中文", L"Chinese (Traditional)", L"Chinese"},
+        {L"ไทย", L"Thai", L"Thailand"}};
+    std::vector<GameLanguage> found;
+    if (gameDir.empty()) return found;
+    for (const auto& language : all) {
+        std::wstring bank = gameDir + L"\\LANGUAGES\\" + language.file + L".bin";
+        if (!exists(bank)) continue;
+        if (language.file == L"English") {
+            std::ifstream in(fs::path(bank), std::ios::binary);
+            std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (data.find("Serwerem EA") != std::string::npos) { found.push_back({L"Polski", language.name, language.file}); continue; }
+        }
+        found.push_back(language);
+    }
+    return found;
+}
+
 double Engine::diskNeededGb(const std::wstring& workDir, const std::wstring& gameDir, bool bundleData) {
     // Measured: 5.5 GB for a full first build without game data (SDK and NDK 2.8 GB of it).
     double needed = exists(workDir + L"\\tools\\android-sdk\\ndk") ? 3.0 : 8.0;
@@ -903,6 +927,8 @@ bool Engine::gradle() {
         if (!exists(options_.losslessDll)) return fail(T(S::ErrorLossless));
         extra += L" -PnfsLosslessDll=" + quote(forward(options_.losslessDll));
     }
+    // The game's language chosen in the builder; without it the APK follows the phone's language.
+    if (!options_.gameLanguage.empty()) extra += L" -PnfsGameLanguage=" + quote(options_.gameLanguage);
     std::wstring arguments = L"assembleRelease --no-daemon --console=plain -PnfsSigning=" +
                              quote(forward(tmp_ + L"\\signing\\signing.properties")) + extra +
                              (options_.diagnostics ? L" -PnfsDiagnostics=ON" : L"");

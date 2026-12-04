@@ -26,7 +26,14 @@ struct BuildOptions {
     std::wstring iconPath;               // the player's own launcher icon (PNG), empty for the port's
     bool diagnostics = false;            // diagnostic build: extra logging, game.log in Download/NFSU2
     std::wstring losslessDll;            // the player's own Lossless.dll for the frame generator, empty for none
+    std::wstring gameLanguage;           // the game's language name ("German", ...), empty to follow the phone
 };
+
+// The game's languages: {label, the game's name for it, LANGUAGES/<file>.bin}, as the APK's GameOptions.LANGUAGES.
+struct GameLanguage { std::wstring label, name, file; };
+// The languages whose text bank is in gameDir\LANGUAGES. The Polish release keeps its text in English.bin,
+// so that one is labelled Polski (the APK does the same).
+std::vector<GameLanguage> gameLanguages(const std::wstring& gameDir);
 
 struct EngineSnapshot {
     std::vector<StepInfo> steps;

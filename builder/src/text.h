@@ -37,6 +37,8 @@ enum class S {
     SteamLink,
     // The player's own Lossless.dll for the frame generator
     RowLossless, AskLossless, AskLosslessWarning, ErrorLossless,
+    // The game's language baked into the APK (the phone's language when none is chosen)
+    RowLanguage, LanguagePhone,
     Count
 };
 
@@ -152,6 +154,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll from your own Lossless Scaling (Steam)^turns on the in-game frame generator.",
         L"The APK contains your Lossless.dll, a paid program.^It is for your own use only. Do not share it.",
         L"Lossless.dll not found.",
+        L"Game language",
+        L"Phone language",
     };
     static const wchar_t* const pl[] = {
         L"Folder gry (wersja 1.2)", L"Folder roboczy", L"Dane gry w APK", L"Klucz podpisu", L"Wybierz...", L"Tak", L"Nie",
@@ -229,6 +233,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll z Twojej kopii Lossless Scaling (Steam)^włącza generator klatek w grze.",
         L"APK zawiera Twój Lossless.dll, płatny program.^Jest tylko do Twojego użytku. Nie udostępniaj go.",
         L"Nie znaleziono pliku Lossless.dll.",
+        L"Język gry",
+        L"Język telefonu",
     };
     static const wchar_t* const es[] = {
         L"Carpeta del juego (versión 1.2)", L"Carpeta de trabajo", L"Datos del juego en el APK", L"Clave de firma", L"Elegir...", L"Sí", L"No",
@@ -306,6 +312,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll de tu copia de Lossless Scaling (Steam)^activa el generador de fotogramas del juego.",
         L"El APK contiene tu Lossless.dll, un programa de pago.^Es solo para tu uso. No lo compartas.",
         L"No se encontró Lossless.dll.",
+        L"Idioma del juego",
+        L"Idioma del teléfono",
     };
     static const wchar_t* const fr[] = {
         L"Dossier du jeu (version 1.2)", L"Dossier de travail", L"Données du jeu dans l'APK", L"Clé de signature", L"Choisir...", L"Oui", L"Non",
@@ -383,6 +391,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll de votre copie de Lossless Scaling (Steam)^active la génération d’images dans le jeu.",
         L"L’APK contient votre Lossless.dll, un programme payant.^Il est réservé à votre usage. Ne le partagez pas.",
         L"Lossless.dll introuvable.",
+        L"Langue du jeu",
+        L"Langue du téléphone",
     };
     static const wchar_t* const de[] = {
         L"Spielordner (Version 1.2)", L"Arbeitsordner", L"Spieldaten im APK", L"Signaturschlüssel", L"Auswählen...", L"Ja", L"Nein",
@@ -460,6 +470,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll aus deinem Lossless Scaling (Steam)^schaltet die Frame-Generierung im Spiel ein.",
         L"Die APK enthält deine Lossless.dll, ein kostenpflichtiges Programm.^Nur für dich. Gib sie nicht weiter.",
         L"Lossless.dll nicht gefunden.",
+        L"Spielsprache",
+        L"Sprache des Handys",
     };
     static const wchar_t* const it[] = {
         L"Cartella del gioco (versione 1.2)", L"Cartella di lavoro", L"Dati del gioco nell'APK", L"Chiave di firma", L"Scegli...", L"Sì", L"No",
@@ -537,6 +549,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll dalla tua copia di Lossless Scaling (Steam)^attiva la generazione dei fotogrammi nel gioco.",
         L"L’APK contiene il tuo Lossless.dll, un programma a pagamento.^È solo per uso personale. Non condividerlo.",
         L"Lossless.dll non trovato.",
+        L"Lingua del gioco",
+        L"Lingua del telefono",
     };
     static const wchar_t* const nl[] = {
         L"Spelmap (versie 1.2)", L"Werkmap", L"Speldata in APK", L"Ondertekeningssleutel", L"Kiezen...", L"Ja", L"Nee",
@@ -614,6 +628,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll uit je eigen Lossless Scaling (Steam)^zet framegeneratie in het spel aan.",
         L"De APK bevat je Lossless.dll, een betaald programma.^Alleen voor eigen gebruik. Deel hem niet.",
         L"Lossless.dll niet gevonden.",
+        L"Taal van de game",
+        L"Taal van de telefoon",
     };
     static const wchar_t* const sv[] = {
         L"Spelmapp (version 1.2)", L"Arbetsmapp", L"Speldata i APK", L"Signeringsnyckel", L"Välj...", L"Ja", L"Nej",
@@ -691,6 +707,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll från ditt eget Lossless Scaling (Steam)^slår på bildrutegenerering i spelet.",
         L"APK:n innehåller din Lossless.dll, ett betalprogram.^Endast för eget bruk. Dela den inte.",
         L"Lossless.dll hittades inte.",
+        L"Spelets språk",
+        L"Telefonens språk",
     };
     static const wchar_t* const da[] = {
         L"Spilmappe (version 1.2)", L"Arbejdsmappe", L"Spildata i APK", L"Signeringsnøgle", L"Vælg...", L"Ja", L"Nej",
@@ -768,6 +786,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll fra dit eget Lossless Scaling (Steam)^slår billedgenerering til i spillet.",
         L"APK’en indeholder din Lossless.dll, et betalt program.^Kun til eget brug. Del den ikke.",
         L"Lossless.dll blev ikke fundet.",
+        L"Spillets sprog",
+        L"Telefonens sprog",
     };
     static const wchar_t* const ja[] = {
         L"ゲームフォルダー (バージョン 1.2)", L"作業フォルダー", L"APK にゲームデータ", L"署名キー", L"選択...", L"はい", L"いいえ",
@@ -845,6 +865,8 @@ inline std::wstring T(S id) {
         L"ご自身の Lossless Scaling (Steam) の Lossless.dll で^ゲーム内のフレーム生成が有効になります。",
         L"APK には有料ソフトであるあなたの Lossless.dll が含まれます。^個人利用のみです。共有しないでください。",
         L"Lossless.dll が見つかりません。",
+        L"ゲームの言語",
+        L"スマートフォンの言語",
     };
     static const wchar_t* const ko[] = {
         L"게임 폴더 (버전 1.2)", L"작업 폴더", L"APK에 게임 데이터", L"서명 키", L"선택...", L"예", L"아니요",
@@ -922,6 +944,8 @@ inline std::wstring T(S id) {
         L"본인 소유 Lossless Scaling (Steam)의 Lossless.dll로^게임 내 프레임 생성이 켜집니다.",
         L"APK에 유료 프로그램인 Lossless.dll이 포함됩니다.^본인만 사용하고 공유하지 마세요.",
         L"Lossless.dll을 찾을 수 없습니다.",
+        L"게임 언어",
+        L"휴대폰 언어",
     };
     static const wchar_t* const zh[] = {
         L"遊戲資料夾 (1.2 版)", L"工作資料夾", L"APK 內含遊戲資料", L"簽署金鑰", L"選擇...", L"是", L"否",
@@ -999,6 +1023,8 @@ inline std::wstring T(S id) {
         L"使用你自己的 Lossless Scaling (Steam) 的 Lossless.dll^即可開啟遊戲內的影格生成。",
         L"APK 內含你的 Lossless.dll（付費軟體）。^僅供個人使用，請勿分享。",
         L"找不到 Lossless.dll。",
+        L"遊戲語言",
+        L"手機語言",
     };
     static const wchar_t* const th[] = {
         L"โฟลเดอร์เกม (เวอร์ชัน 1.2)", L"โฟลเดอร์ทำงาน", L"ข้อมูลเกมใน APK", L"คีย์ลงนาม", L"เลือก...", L"ใช่", L"ไม่",
@@ -1076,6 +1102,8 @@ inline std::wstring T(S id) {
         L"Lossless.dll จาก Lossless Scaling (Steam) ของคุณ^เปิดการสร้างเฟรมเพิ่มในเกม",
         L"APK มี Lossless.dll ของคุณซึ่งเป็นโปรแกรมแบบเสียเงิน^ใช้ได้เฉพาะตัวคุณ ห้ามแชร์",
         L"ไม่พบ Lossless.dll",
+        L"ภาษาของเกม",
+        L"ภาษาของโทรศัพท์",
     };
     static_assert(sizeof en / sizeof en[0] == (size_t)S::Count, "English texts");
     static_assert(sizeof pl / sizeof pl[0] == (size_t)S::Count, "Polish texts");

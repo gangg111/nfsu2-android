@@ -183,7 +183,7 @@ public:
 
     void init() {
         gameDir = readSetting(L"game"); workDir = readSetting(L"work"); bundle = readSetting(L"bundle") == L"1"; icon = readSetting(L"icon"); diagnostics = readSetting(L"diagnostics") == L"1";
-        losslessDll = readSetting(L"lossless");
+        losslessDll = readSetting(L"lossless"); gameLanguage = readSetting(L"language");
         if (workDir.empty()) workDir = defaultWorkDir();
         recheck();
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
@@ -275,6 +275,7 @@ private:
                   : Engine::gameExeSupported(gameDir) ? GameOk : GameWrong;
         diskFree = Engine::diskFreeGb(workDir);
         diskNeeded = Engine::diskNeededGb(workDir, gameDir, bundle);
+        languages = gameLanguages(gameDir);
     }
 
     // Time on the progress screen: elapsed, and what is left from each step's measured length
@@ -334,6 +335,8 @@ private:
     }
     std::wstring gameDir, workDir, icon;  // icon: the player's PNG, empty for the port's own
     std::wstring losslessDll;             // the player's Lossless.dll for the frame generator, empty for none
+    std::wstring gameLanguage;            // the game's language name baked into the APK, empty: the phone's
+    std::vector<GameLanguage> languages;  // the game folder's languages (read in recheck)
     bool bundle = false, diagnostics = false, reported = false;
     int row = 0;     // selected row (main screen)
     int button = -1; // hovered bottom button (0 top, 1 bottom), 2 the Steam logo
@@ -549,14 +552,25 @@ private:
         if (cleanPicture) return {{T(S::RowGame), T(S::Choose), false}, {T(S::RowWork), T(S::Choose), false},
                 {T(S::RowData), T(S::No), true}, {T(S::RowKey), T(S::KeyNew), false},
                 {T(S::RowIcon), T(S::IconDefault), false}, {T(S::RowDiagnostics), T(S::No), true},
-                {T(S::RowLossless), T(S::Choose), false}};
+                {T(S::RowLossless), T(S::Choose), false}, {T(S::RowLanguage), T(S::LanguagePhone), true}};
         return {{T(S::RowGame), game, false, !gameDir.empty() && gameCheck != GameOk},
                 {T(S::RowWork), work, false, diskNeeded < 0 || diskFree < diskNeeded},
                 {T(S::RowData), T(bundle ? S::Yes : S::No), true},
                 {T(S::RowKey), T(keySaved() ? S::KeySaved : S::KeyNew), false},
                 {T(S::RowIcon), icon.empty() ? T(S::IconDefault) : fs::path(icon).filename().wstring(), false},
                 {T(S::RowDiagnostics), T(diagnostics ? S::Yes : S::No), true},
-                {T(S::RowLossless), losslessDll.empty() ? T(S::Choose) : losslessDll, false, !losslessDll.empty() && !fs::exists(losslessDll)}};
+                {T(S::RowLossless), losslessDll.empty() ? T(S::Choose) : losslessDll, false, !losslessDll.empty() && !fs::exists(losslessDll)},
+                {T(S::RowLanguage), languageLabel(), true, !gameLanguage.empty() && languageIndex() < 0}};
+    }
+    // The game folder's languages; the chosen one shown by its own name, in red when that folder lacks it.
+    int languageIndex() const {
+        for (int i = 0; i < (int)languages.size(); ++i) if (languages[i].name == gameLanguage) return i;
+        return -1;
+    }
+    std::wstring languageLabel() const {
+        if (gameLanguage.empty()) return T(S::LanguagePhone);
+        int i = languageIndex();
+        return i >= 0 ? languages[i].label : gameLanguage;
     }
 
     void drawMain() {
@@ -678,7 +692,7 @@ private:
     void activateRow(int i) {
         if (i == 0) { auto path = pickFolder(hwnd, gameDir); if (!path.empty()) { gameDir = path; writeSetting(L"game", gameDir); recheck(); } }
         else if (i == 1) { auto path = pickFolder(hwnd, workDir); if (!path.empty()) { workDir = path; writeSetting(L"work", workDir); recheck(); } }
-        else if (i == 2 || i == 5) toggle(i);
+        else if (i == 2 || i == 5 || i == 7) toggle(i);
         else if (i == 3) {
             auto open = [] { std::error_code e; fs::create_directories(keyFolder(), e);
                              ShellExecuteW(nullptr, L"open", keyFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL); };
@@ -717,9 +731,16 @@ private:
         openDialog(ok ? T(S::BackupDone) + to.wstring() : T(S::ErrorBackup), {T(S::ButtonOk)}, 0, nullptr);
     }
 
-    // The two Yes/No rows: game data in the APK (2) and the diagnostic build (5).
-    void toggle(int i) {
-        if (i == 2) { bundle = !bundle; writeSetting(L"bundle", bundle ? L"1" : L"0"); recheck(); }
+    // The two Yes/No rows: game data in the APK (2) and the diagnostic build (5); the game's language (7)
+    // steps through the phone's language and the game folder's languages.
+    void toggle(int i, int direction = 1) {
+        if (i == 7) {
+            int n = (int)languages.size() + 1, at = languageIndex() + 1;  // 0: the phone's language
+            at = (at + n + direction) % n;
+            gameLanguage = at == 0 ? std::wstring() : languages[at - 1].name;
+            writeSetting(L"language", gameLanguage);
+        }
+        else if (i == 2) { bundle = !bundle; writeSetting(L"bundle", bundle ? L"1" : L"0"); recheck(); }
         else { diagnostics = !diagnostics; writeSetting(L"diagnostics", diagnostics ? L"1" : L"0"); }
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -732,7 +753,9 @@ private:
         std::error_code e;
         if (gameDir.empty() || !fs::exists(gameDir + L"\\SPEED2.EXE", e)) { openDialog(T(S::NeedGame), {T(S::ButtonOk)}, 0, nullptr); return; }
         auto go = [this](bool accepted) {
-            BuildOptions options{gameDir, workDir, bundle, accepted, sourceRepo, sourceRef, icon, diagnostics, losslessDll};
+            // A language the game folder lacks is not baked in: the APK then follows the phone.
+            BuildOptions options{gameDir, workDir, bundle, accepted, sourceRepo, sourceRef, icon, diagnostics, losslessDll,
+                                 languageIndex() >= 0 ? gameLanguage : std::wstring()};
             screen = Progress; reported = false; button = -1;
             buildStart = stepStart = GetTickCount64(); buildEnd = 0; lastStep = -1;
             engine.start(options);
@@ -974,7 +997,7 @@ public:
             if (i != row) { row = i; InvalidateRect(hwnd, nullptr, FALSE); }
             if (!click) return;
             // A two-value row flips wherever it is clicked (arrows included); the others open their picker.
-            if (rows[i].choice) toggle(i); else activateRow(i);
+            if (rows[i].choice) toggle(i, leftArrow(r).hit(x, y) ? -1 : 1); else activateRow(i);
             return;
         }
     }
@@ -1002,7 +1025,7 @@ public:
         int n = (int)mainRows().size();
         if (vk == VK_UP) row = (row + n - 1) % n;
         else if (vk == VK_DOWN) row = (row + 1) % n;
-        else if ((vk == VK_LEFT || vk == VK_RIGHT) && mainRows()[row].choice) toggle(row);
+        else if ((vk == VK_LEFT || vk == VK_RIGHT) && mainRows()[row].choice) toggle(row, vk == VK_LEFT ? -1 : 1);
         else if (vk == VK_RETURN) activateRow(row);
         else if (vk == L'B' || vk == VK_F5) startBuild();
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1059,7 +1082,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         BuildOptions options{argument(argc, argv, L"--game"), argument(argc, argv, L"--work"), flag(argc, argv, L"--bundle"),
                              flag(argc, argv, L"--accept-sdk-license"), repo.empty() ? BUILDER_SOURCE_REPO : repo,
                              ref.empty() ? BUILDER_SOURCE_REF : ref, argument(argc, argv, L"--icon"), flag(argc, argv, L"--diagnostics"),
-                             argument(argc, argv, L"--lossless")};
+                             argument(argc, argv, L"--lossless"), argument(argc, argv, L"--language")};
         engine.start(options);
         EngineSnapshot s;
         do { Sleep(500); s = engine.snapshot(); } while (!s.finished);

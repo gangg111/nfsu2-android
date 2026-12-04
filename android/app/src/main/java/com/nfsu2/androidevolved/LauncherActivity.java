@@ -543,7 +543,8 @@ public final class LauncherActivity extends Activity {
         String[] loader = GpuDrivers.loaderArguments(this);
         // The phone's language when the game has it, English otherwise; read again on every start,
         // so changing the system language changes the game's.
-        GameOptions.prefs(this).edit().putString(GameOptions.LANGUAGE, GameOptions.systemLanguage(gameRoot())).apply();
+        // The builder's Game language row wins when the player's copy has that language.
+        GameOptions.prefs(this).edit().putString(GameOptions.LANGUAGE, GameOptions.chosenLanguage(this, gameRoot())).apply();
         startActivity(new Intent(this, GameActivity.class)
                 .putExtra("language", GameOptions.language(this))
                 .putExtra("renderWidth", size[0]).putExtra("renderHeight", size[1])

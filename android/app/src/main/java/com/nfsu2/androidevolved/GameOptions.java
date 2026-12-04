@@ -113,6 +113,13 @@ final class GameOptions {
         return "English UK";
     }
 
+    /** The language baked in by the builder (R.string.nfs_game_language) when root has it, the phone's otherwise. */
+    static String chosenLanguage(Context context, java.io.File root) {
+        String chosen = context.getString(R.string.nfs_game_language);
+        if (!chosen.isEmpty()) for (String[] language : languages(root)) if (language[1].equals(chosen)) return chosen;
+        return systemLanguage(root);
+    }
+
     private static boolean contains(java.io.File file, byte[] needle) {
         try {
             byte[] data = java.nio.file.Files.readAllBytes(file.toPath());
