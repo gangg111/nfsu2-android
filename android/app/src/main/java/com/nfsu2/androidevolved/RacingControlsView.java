@@ -743,10 +743,13 @@ final class RacingControlsView extends View {
         if(action==MotionEvent.ACTION_MOVE&&hudZone>=0){
             float u=hudUnit();
             hudOffsets[hudZone*2]+=(x-hudLastX)/u;hudOffsets[hudZone*2+1]+=(y-hudLastY)/u;hudLastX=x;hudLastY=y;
-            RectF r=hudZoneRect(hudZone);   // keep the zone on the screen
+            // A zone may go past the edge (its box counts clear parts of the game's textures), but a quarter
+            // of it, at least 48 px, stays on the screen so it can still be grabbed.
+            RectF r=hudZoneRect(hudZone);
             if(r!=null){
-                if(r.left<0)hudOffsets[hudZone*2]-=r.left/u;else if(r.right>getWidth())hudOffsets[hudZone*2]-=(r.right-getWidth())/u;
-                if(r.top<0)hudOffsets[hudZone*2+1]-=r.top/u;else if(r.bottom>getHeight())hudOffsets[hudZone*2+1]-=(r.bottom-getHeight())/u;
+                float keepX=Math.max(48,r.width()/4),keepY=Math.max(48,r.height()/4);
+                if(r.right<keepX)hudOffsets[hudZone*2]+=(keepX-r.right)/u;else if(r.left>getWidth()-keepX)hudOffsets[hudZone*2]-=(r.left-getWidth()+keepX)/u;
+                if(r.bottom<keepY)hudOffsets[hudZone*2+1]+=(keepY-r.bottom)/u;else if(r.top>getHeight()-keepY)hudOffsets[hudZone*2+1]-=(r.top-getHeight()+keepY)/u;
             }
             hudEditor.moved(hudOffsets);invalidate();return true;
         }

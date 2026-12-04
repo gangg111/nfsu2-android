@@ -15,6 +15,8 @@ std::map<uint32_t,uint32_t> soundMethodCalls;
 uint32_t soundToken{};
 #ifdef __ANDROID__
 AAudioStream* soundStream=nullptr;
+// Guards soundStream: a disconnected stream is replaced on its own thread.
+std::mutex soundStreamMutex;
 int32_t soundLastXruns=0;
 std::atomic<uint32_t> soundCallbackPeakUs{0};
 aaudio_data_callback_result_t soundCallback(AAudioStream*,void*,void* data,int32_t frames){
@@ -31,6 +33,7 @@ aaudio_data_callback_result_t soundCallback(AAudioStream*,void*,void* data,int32
 // phones, and those drivers report no xruns, so the old grow-on-xrun rule
 // never fired. A racing game does not need lower latency than this.
 constexpr int32_t soundTargetMs=40,soundMaximumMs=100;
+void soundErrorCallback(AAudioStream*,void*,aaudio_result_t error);
 AAudioStream* openSoundStream(aaudio_performance_mode_t mode){
     AAudioStreamBuilder* builder=nullptr;
     if(AAudio_createStreamBuilder(&builder)!=AAUDIO_OK)return nullptr;
@@ -41,6 +44,7 @@ AAudioStream* openSoundStream(aaudio_performance_mode_t mode){
     AAudioStreamBuilder_setPerformanceMode(builder,mode);
     AAudioStreamBuilder_setBufferCapacityInFrames(builder,48000*soundMaximumMs/1000);
     AAudioStreamBuilder_setDataCallback(builder,soundCallback,nullptr);
+    AAudioStreamBuilder_setErrorCallback(builder,soundErrorCallback,nullptr);
     AAudioStream* stream=nullptr;
     auto status=AAudioStreamBuilder_openStream(builder,&stream);AAudioStreamBuilder_delete(builder);
     return status==AAUDIO_OK?stream:nullptr;
@@ -50,7 +54,7 @@ int32_t soundFrames(int32_t milliseconds){
     if(burst>0)frames=(frames+burst-1)/burst*burst;
     return std::min(frames,AAudioStream_getBufferCapacityInFrames(soundStream));
 }
-bool startSoundStream(){
+bool startSoundStreamLocked(){
     if(soundStream)return true;
     soundStream=openSoundStream(AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     // Some MediaTek low-latency streams cap the buffer at two bursts (512 frames).
@@ -62,9 +66,23 @@ bool startSoundStream(){
     soundMixer.rate=unsigned(AAudioStream_getSampleRate(soundStream));
     AAudioStream_setBufferSizeInFrames(soundStream,soundFrames(soundTargetMs));
     soundLastXruns=0;soundCallbackPeakUs=0;
+    if(guestPaused.load()){NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","AAudio stream opened paused: %u Hz",soundMixer.rate);return true;}
     auto status=AAudioStream_requestStart(soundStream);
     if(status!=AAUDIO_OK){AAudioStream_close(soundStream);soundStream=nullptr;return false;}
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","AAudio stereo float stream started: %u Hz",soundMixer.rate);return true;
+}
+bool startSoundStream(){std::lock_guard<std::mutex> lock(soundStreamMutex);return startSoundStreamLocked();}
+// Screen recording with media sound (playback capture) moves the output off the low-latency path and
+// disconnects the stream: the data callback stops for good, the game waited on its sound buffers and
+// froze, and pausing it timed out (-885). AAudio wants the stream replaced from another thread.
+void soundErrorCallback(AAudioStream* stream,void*,aaudio_result_t error){
+    NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","AAudio stream error %d, reopening",int(error));
+    std::thread([stream]{
+        std::lock_guard<std::mutex> lock(soundStreamMutex);
+        if(soundStream!=stream)return;   // already replaced or shut down
+        AAudioStream_requestStop(soundStream);AAudioStream_close(soundStream);soundStream=nullptr;
+        if(!startSoundStreamLocked())NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","AAudio stream reopen failed");
+    }).detach();
 }
 // Diagnostic capture (flag file /sdcard/nfsu2/audio_dump): from the first race,
 // 40 s of the stream the guest publishes (its own mix, in publish order) and of
@@ -97,6 +115,7 @@ void serviceSoundCapture(){
 // Called on the guest thread after Present, never from the real-time callback.
 // Grow only after an actual underrun, one burst at a time, bounded by capacity.
 void serviceGuestSound(){
+    std::lock_guard<std::mutex> streamLock(soundStreamMutex);
     if(!soundStream)return;
     serviceSoundCapture();
     int32_t xruns=AAudioStream_getXRunCount(soundStream),burst=AAudioStream_getFramesPerBurst(soundStream);
@@ -131,7 +150,8 @@ bool startSoundStream(){return true;} // Host tests inspect the mixer; no physic
 #endif
 void shutdownGuestSound(){
 #ifdef __ANDROID__
-    if(soundStream){AAudioStream_requestStop(soundStream);AAudioStream_close(soundStream);soundStream=nullptr;}
+    {std::lock_guard<std::mutex> lock(soundStreamMutex);
+        if(soundStream){AAudioStream_requestStop(soundStream);AAudioStream_close(soundStream);soundStream=nullptr;}}
 #endif
     for(auto& item:soundObjects){auto& object=item.second;if(object.voice)soundMixer.remove(object.voice);
         if(object.guestSamples)heaps->free(GuestHeaps::process,object.guestSamples);

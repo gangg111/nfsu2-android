@@ -1241,6 +1241,7 @@ void setGuestPaused(bool paused) {
     // closed. Pause the output with the guest and restart it on resume.
     bool previous=guestPaused.exchange(paused);
     if(paused)gpuTurbo.release();   // the KGSL property is device-wide and outlives the app
+    std::lock_guard<std::mutex> soundLock(soundStreamMutex);
     if(previous!=paused&&soundStream){
         aaudio_result_t status=paused?AAudioStream_requestPause(soundStream):AAudioStream_requestStart(soundStream);
         if(status!=AAUDIO_OK)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFS","Audio %s failed: %d",paused?"pause":"resume",int(status));
@@ -1521,14 +1522,14 @@ std::unordered_map<uint32_t,Moved> moved;    // by node
 uint32_t movedNodes=0;
 void carried(uint32_t node,float x,float y,float& dx,float& dy);
 bool ringOk(Reader& r,uint32_t cache);
-struct DrawnBox{Bounds b;uint32_t frame;};
+struct DrawnBox{Bounds b,soft;uint32_t frame;};
 std::unordered_map<uint32_t,DrawnBox> drawnBoxes;   // by cache: its box at its last draw
 // Where a kept geometry is drawn, without the move (dx,dy) it carries, in the units of the anchors
 // (centred: x runs from 0 to 2/[0x79AC10]; y is centred on 240 at any height, because on screens
 // narrower than 4:3 the Vert+ offset after 0x79AC14 keeps 240 in the middle, test 25 unfolded).
 // Read at its draw, right after it got its move, so the move it carries is known (test 23: read between
 // frames, a text the game had made again counted its move twice).
-bool geometryBounds(Reader& r,uint32_t cache,Bounds& b,float dx,float dy){
+bool geometryBounds(Reader& r,uint32_t cache,Bounds& b,Bounds& soft,float dx,float dy){
     if(!cache)return false;
     float sx=r.f(0x0079AC10u);
     if(!r.ok||!(sx>0)||!ringOk(r,cache))return false;
@@ -1544,40 +1545,51 @@ bool geometryBounds(Reader& r,uint32_t cache,Bounds& b,float dx,float dy){
         for(uint32_t k=0;k<4;++k){float vx=r.f(q+k*0x10)-dx-cx,vy=r.f(q+k*0x10+4)-dy-cy;
             if(r.ok&&std::fabs(vx)<2000&&std::fabs(vy)<2000)quad.add(vx,vy,vx,vy);}
         // A texture page drawn whole (256x256 behind the speedometer, test 24) is mostly clear in its
-        // texture: no HUD piece in a corner is that big, so it does not size the zone.
-        if(quad.any()&&(quad.x1-quad.x0<250||quad.y1-quad.y0<250))b.add(quad);
+        // texture: no HUD piece in a corner is that big, so it does not size the zone. On the unfolded
+        // Fold (Vert+) the same page is drawn 292x241 and passed the old "either side under 250" test,
+        // so the speedometer's zone took its whole square (test 40): a quad big both ways is the page.
+        bool page=quad.any()&&quad.x1-quad.x0>=220&&quad.y1-quad.y0>=220;
+#ifdef NFS_DIAGNOSTICS
+        if(page){static int pages=0;if(pages<8){++pages;NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD page left out of its zone: cache=%08x box=%.0f,%.0f-%.0f,%.0f",cache,quad.x0,quad.y0,quad.x1,quad.y1);}}
+#endif
+        // A strip of a page (256 wide, test 42 unfolded: the speedometer's two arcs, 256x128, clear on
+        // their right third) only tells how high its piece reaches: see sortZones.
+        float w=quad.x1-quad.x0,h=quad.y1-quad.y0;
+        bool strip=!page&&quad.any()&&std::max(w,h)>=250&&std::min(w,h)>=100;
+        if(strip)soft.add(quad);
+        else if(quad.any()&&!page)b.add(quad);
     }
     return r.ok;   // kept geometry read, even when nothing of it shows
 }
 // What an object and its children show on the screen: drawn pieces inside the 640x480 area (wider
 // screens included). An image's size is its width and height; a text's is a scale, so it counts as a
 // 40x16 box around its anchor (game.log HUD dump, test 17).
-Bounds subtree(Reader& r,uint32_t object,float px,float py,int depth,int& budget){
+Bounds subtree(Reader& r,uint32_t object,float px,float py,int depth,int& budget,Bounds& soft){
     Bounds b;
     if(budget--<=0)return b;
     uint32_t type=r.u(object+0x18),data=r.u(object+0x2c);
     float x=px+(data?r.f(data+0x1c):0),y=py+(data?r.f(data+0x20):0);
     bool drawnHere=data&&onScreen(x,y)&&(type==1||type==2)&&drawnNow(r,object);
-    if(drawnHere){auto g=drawnBoxes.find(r.u(object+0x58));if(g!=drawnBoxes.end()){b.add(g->second.b);}
+    if(drawnHere){auto g=drawnBoxes.find(r.u(object+0x58));if(g!=drawnBoxes.end()){b.add(g->second.b);soft.add(g->second.soft);}
         else if(type==1){float w=r.f(data+0x38),h=r.f(data+0x3c);if(r.ok&&w>0&&h>0&&w<600&&h<600)b.add(x-w/2,y-h/2,x+w/2,y+h/2);}
         else b.add(x-20,y-8,x+20,y+8);}
     if(type==5&&depth<8)for(uint32_t child=r.u(object+0x64),guard=0;child&&r.ok&&guard<500;child=r.u(child+4),++guard)
-        b.add(subtree(r,child,x,y,depth+1,budget));
+        b.add(subtree(r,child,x,y,depth+1,budget,soft));
     return b;
 }
 // The pieces the player moves: the top elements of the HUD_* packages, a group whole unless its drawn
 // pieces spread wider than a corner (then its children). A unit with nothing drawn now is placed by its
 // anchor, so a piece that shows up later is already in its corner.
-struct Unit{uint32_t object,data;Bounds b;float x,y;};
+struct Unit{uint32_t object,data;Bounds b;float x,y;Bounds soft;};
 void collectUnits(Reader& r,uint32_t first,float px,float py,int depth,int& budget,std::vector<Unit>& units){
     for(uint32_t object=first,guard=0;object&&r.ok&&guard<500&&budget>0;object=r.u(object+4),++guard){
         uint32_t type=r.u(object+0x18),data=r.u(object+0x2c);
         float x=px+(data?r.f(data+0x1c):0),y=py+(data?r.f(data+0x20):0);
-        Bounds b=subtree(r,object,px,py,depth,budget);
+        Bounds soft;Bounds b=subtree(r,object,px,py,depth,budget,soft);
         if(!r.ok)return;
         bool group=type==5&&depth<8;
         if(group&&(b.any()?(b.x1-b.x0>300||b.y1-b.y0>220):!onScreen(x,y)))collectUnits(r,r.u(object+0x64),x,y,depth+1,budget,units);
-        else if(data&&(b.any()||onScreen(x,y)))units.push_back({object,data,b,x,y});
+        else if(data&&(b.any()||onScreen(x,y)))units.push_back({object,data,b,x,y,soft});
     }
 }
 // The speedometer, the minimap with its compass, the cash counter: each is many separate objects (game.log
@@ -1586,6 +1598,7 @@ void collectUnits(Reader& r,uint32_t first,float px,float py,int depth,int& budg
 // so no piece of it stays behind; a block across the middle stays put. A chain spreading over more than
 // a corner (pieces touching across the screen) is not glued.
 std::unordered_map<uint32_t,int> placed;     // unit object -> zone
+std::unordered_map<uint32_t,Bounds> placedBox;   // unit object -> its drawn box (diagnostics)
 void sortZones(std::vector<Unit>& units,Bounds zones[4]){
     size_t n=units.size();std::vector<size_t> root(n);
     for(size_t i=0;i<n;++i)root[i]=i;
@@ -1595,18 +1608,24 @@ void sortZones(std::vector<Unit>& units,Bounds zones[4]){
         const Bounds &p=units[i].b,&q=units[j].b;
         if(p.x0-gap<=q.x1&&q.x0-gap<=p.x1&&p.y0-gap<=q.y1&&q.y0-gap<=p.y1)root[find(i)]=find(j);
     }
-    std::vector<Bounds> blocks(n);
+    std::vector<Bounds> blocks(n);Bounds softs[4];
     for(size_t i=0;i<n;++i)blocks[find(i)].add(units[i].b);
     for(size_t i=0;i<n;++i){
         const Unit& u=units[i];
         Bounds block=blocks[find(i)];
         if(block.any()&&(block.x1-block.x0>360||block.y1-block.y0>260))block=u.b;   // not glued
+        if(!block.any())block=u.soft;
         float cx=block.any()?(block.x0+block.x1)/2:u.x,cy=block.any()?(block.y0+block.y1)/2:u.y;
         if(std::fabs(cx)<80)continue;
         int zone=(cx<0?0:1)+(cy<0?0:2);
-        placed[u.object]=zone;
-        zones[zone].add(u.b);
+        placed[u.object]=zone;placedBox[u.object]=u.b;
+        zones[zone].add(u.b);softs[zone].add(u.soft);
     }
+    // Strips of a page reach only as far sideways as the zone's solid pieces; they can raise or lower it.
+    for(int z=0;z<4;++z){const Bounds& t=softs[z];if(!t.any())continue;
+        if(!zones[z].any()){zones[z]=t;continue;}
+        if(t.x1<zones[z].x0||t.x0>zones[z].x1)continue;
+        zones[z].y0=std::min(zones[z].y0,t.y0);zones[z].y1=std::max(zones[z].y1,t.y1);}
 }
 void writeFloat(uint32_t va,float v){uint32_t u;std::memcpy(&u,&v,4);write32(va,u);}
 // The ring of quads of a kept geometry, when it closes (the cache may be half made or freed).
@@ -1652,7 +1671,7 @@ void drawGeometry(uint32_t cache){
     auto t=targets.find(cache);
     if(t==targets.end())return;
     Reader r;moveGeometry(r,cache,t->second.dx,t->second.dy);
-    Bounds b;if(geometryBounds(r,cache,b,t->second.dx,t->second.dy))drawnBoxes[cache]={b,layoutFrames};
+    Bounds b,soft;if(geometryBounds(r,cache,b,soft,t->second.dx,t->second.dy))drawnBoxes[cache]={b,soft,layoutFrames};
 }
 void moveAll(Reader& r,uint32_t first,int zone,int depth,int& budget){
     for(uint32_t object=first,guard=0;object&&r.ok&&guard<500&&budget>0;object=r.u(object+4),++guard,--budget){
@@ -1697,7 +1716,7 @@ void updateLayout(){
     nfs_hud_draw=drawGeometry;
     ++layoutFrames;
     Bounds zones[4];std::string mode;
-    placed.clear();
+    placed.clear();placedBox.clear();
     std::vector<uint32_t> packages;
     if(inputDrivingMode.load()){
         Reader r;int budget=4000;
@@ -1735,10 +1754,12 @@ void updateLayout(){
             mode.c_str(),drawnCount,placed.size(),movedNodes,moved.size(),Reader{}.f(0x0079AC10u),Reader{}.f(0x0079AC14u),
             zones[0].x0,zones[0].y0,zones[0].x1,zones[0].y1,zones[1].x0,zones[1].y0,zones[1].x1,zones[1].y1,
             zones[2].x0,zones[2].y0,zones[2].x1,zones[2].y1,zones[3].x0,zones[3].y0,zones[3].x1,zones[3].y1);
-        if(logged<=6)for(auto& [object,zone]:placed){Reader r;uint32_t data=r.u(object+0x2c),cache=r.u(object+0x58);
+        static int unitLogs=0;
+        if(drawnCount>0&&unitLogs<3&&++unitLogs)for(auto& [object,zone]:placed){Reader r;uint32_t data=r.u(object+0x2c),cache=r.u(object+0x58);
             float dx,dy;nfs_hud_zone_delta(zone,&dx,&dy);
             uint32_t node=cache?r.u(cache+0x18):0;float vx=node&&node!=cache+0x18?r.f(node+0x10):0,vy=node&&node!=cache+0x18?r.f(node+0x14):0;
-            Bounds g;{auto d=drawnBoxes.find(cache);if(d!=drawnBoxes.end())g=d->second.b;}(void)data;
+            Bounds g;{auto d=placedBox.find(object);if(d!=placedBox.end())g=d->second;}(void)data;
+            if(!g.any())continue;
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD placed object=%08x hash=%08x type=%u zone=%d move=(%.0f,%.0f) cache=%08x v0=(%.1f,%.1f) box=%.0f,%.0f-%.0f,%.0f",
                 object,r.u(object+0x10),r.u(object+0x18),zone,dx,dy,cache,vx,vy,g.x0,g.y0,g.x1,g.y1);}
     }}
