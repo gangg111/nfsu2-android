@@ -2,7 +2,7 @@
 #   cmake -S builder -B builder/build -A x64 [-DBUILDER_SOURCE_REPO=<git url>] [-DBUILDER_SOURCE_REF=<commit>]
 #   cmake --build builder/build --config Release
 cmake_minimum_required(VERSION 3.21)
-project(NFSU2AndroidBuilder VERSION 1.1.0 LANGUAGES CXX RC)
+project(NFSU2AndroidBuilder VERSION 1.0.1 LANGUAGES CXX RC)
 
 set(BUILDER_SOURCE_REPO "https://github.com/gangg111/nfsu2-android.git" CACHE STRING "Git repository of the port")
 set(BUILDER_SOURCE_REF "main" CACHE STRING "Commit (or branch) of the port the builder builds")
