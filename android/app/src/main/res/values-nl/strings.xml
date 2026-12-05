@@ -69,4 +69,29 @@
     <string name="gpu_turbo">GPU-turbo</string>
     <string name="gpu_turbo_auto">Automatisch</string>
     <string name="hud_layout">Spel-HUD verplaatsen</string>
+    <string name="pad_buttons">Controllerknoppen</string>
+    <string name="pad_gas">Gas</string>
+    <string name="pad_brake">Rem / achteruit</string>
+    <string name="pad_handbrake">Handrem</string>
+    <string name="pad_camera">Camera wisselen</string>
+    <string name="pad_shift_down">Terugschakelen</string>
+    <string name="pad_shift_up">Opschakelen</string>
+    <string name="pad_nitrous">Nitro</string>
+    <string name="pad_look_back">Achterom kijken</string>
+    <string name="pad_none">Geen</string>
+    <string name="pad_defaults">Standaard herstellen</string>
+    <string name="pad_cross">Kruis</string>
+    <string name="pad_circle">Cirkel</string>
+    <string name="pad_square">Vierkant</string>
+    <string name="pad_triangle">Driehoek</string>
+    <string name="pad_press">Druk op een controllerknop voor:
+%1$s</string>
+    <string name="pad_sms">SMS</string>
+    <string name="pad_map">Kaart</string>
+    <string name="pad_pause">Pauze</string>
+    <string name="pad_engage">Actie (garage, winkel)</string>
+    <string name="pad_dpad_up">D-pad omhoog</string>
+    <string name="pad_dpad_down">D-pad omlaag</string>
+    <string name="pad_dpad_left">D-pad links</string>
+    <string name="pad_dpad_right">D-pad rechts</string>
 </resources>

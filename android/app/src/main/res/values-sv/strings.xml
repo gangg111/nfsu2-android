@@ -69,4 +69,29 @@
     <string name="gpu_turbo">GPU-turbo</string>
     <string name="gpu_turbo_auto">Automatisk</string>
     <string name="hud_layout">Flytta spelets HUD</string>
+    <string name="pad_buttons">Handkontrollens knappar</string>
+    <string name="pad_gas">Gas</string>
+    <string name="pad_brake">Broms / back</string>
+    <string name="pad_handbrake">Handbroms</string>
+    <string name="pad_camera">Byt kamera</string>
+    <string name="pad_shift_down">Växla ner</string>
+    <string name="pad_shift_up">Växla upp</string>
+    <string name="pad_nitrous">Nitro</string>
+    <string name="pad_look_back">Titta bakåt</string>
+    <string name="pad_none">Ingen</string>
+    <string name="pad_defaults">Återställ standard</string>
+    <string name="pad_cross">Kryss</string>
+    <string name="pad_circle">Cirkel</string>
+    <string name="pad_square">Fyrkant</string>
+    <string name="pad_triangle">Triangel</string>
+    <string name="pad_press">Tryck på en knapp på handkontrollen för:
+%1$s</string>
+    <string name="pad_sms">SMS</string>
+    <string name="pad_map">Karta</string>
+    <string name="pad_pause">Paus</string>
+    <string name="pad_engage">Åtgärd (garage, butik)</string>
+    <string name="pad_dpad_up">Styrkors upp</string>
+    <string name="pad_dpad_down">Styrkors ner</string>
+    <string name="pad_dpad_left">Styrkors vänster</string>
+    <string name="pad_dpad_right">Styrkors höger</string>
 </resources>

@@ -69,4 +69,29 @@
     <string name="gpu_turbo">เทอร์โบ GPU</string>
     <string name="gpu_turbo_auto">อัตโนมัติ</string>
     <string name="hud_layout">ย้ายหน้าจอแสดงผลของเกม</string>
+    <string name="pad_buttons">ปุ่มคอนโทรลเลอร์</string>
+    <string name="pad_gas">คันเร่ง</string>
+    <string name="pad_brake">เบรก / ถอยหลัง</string>
+    <string name="pad_handbrake">เบรกมือ</string>
+    <string name="pad_camera">เปลี่ยนมุมกล้อง</string>
+    <string name="pad_shift_down">ลดเกียร์</string>
+    <string name="pad_shift_up">เพิ่มเกียร์</string>
+    <string name="pad_nitrous">ไนตรัส</string>
+    <string name="pad_look_back">มองหลัง</string>
+    <string name="pad_none">ไม่มี</string>
+    <string name="pad_defaults">คืนค่าเริ่มต้น</string>
+    <string name="pad_cross">กากบาท</string>
+    <string name="pad_circle">วงกลม</string>
+    <string name="pad_square">สี่เหลี่ยม</string>
+    <string name="pad_triangle">สามเหลี่ยม</string>
+    <string name="pad_press">กดปุ่มบนคอนโทรลเลอร์สำหรับ:
+%1$s</string>
+    <string name="pad_sms">SMS</string>
+    <string name="pad_map">แผนที่</string>
+    <string name="pad_pause">หยุดชั่วคราว</string>
+    <string name="pad_engage">แอ็กชัน (โรงรถ, ร้านค้า)</string>
+    <string name="pad_dpad_up">ปุ่มทิศทางขึ้น</string>
+    <string name="pad_dpad_down">ปุ่มทิศทางลง</string>
+    <string name="pad_dpad_left">ปุ่มทิศทางซ้าย</string>
+    <string name="pad_dpad_right">ปุ่มทิศทางขวา</string>
 </resources>

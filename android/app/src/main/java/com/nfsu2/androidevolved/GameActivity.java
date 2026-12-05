@@ -110,8 +110,8 @@ public final class GameActivity extends NativeActivity {
      * Pads in "keyboard" mode report only KEYBOARD but still have gamepad buttons.
      */
     private void updateGamepads() {
-        boolean connected=false;
-        java.util.ArrayList<Integer> accepted=new java.util.ArrayList<>();
+        boolean connected=false;padPointer=false;
+        java.util.ArrayList<Integer> accepted=new java.util.ArrayList<>(),axes=new java.util.ArrayList<>();
         StringBuilder seen=new StringBuilder();
         for(int id:android.view.InputDevice.getDeviceIds()) {
             android.view.InputDevice device=android.view.InputDevice.getDevice(id);
@@ -125,17 +125,70 @@ public final class GameActivity extends NativeActivity {
             boolean keys=(sources&android.view.InputDevice.SOURCE_KEYBOARD)==android.view.InputDevice.SOURCE_KEYBOARD&&
                     device.getKeyboardType()!=android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC&&
                     device.hasKeys(android.view.KeyEvent.KEYCODE_BUTTON_A)[0];
-            boolean pad=device.isExternal()&&(buttons||stick||keys);
+            // Built-in controls count when they come from a pad maker (the Steam Deck's are internal); the
+            // motion sensors and touchpads of DualSense, DualShock 4, Switch and Steam Deck pads are separate
+            // devices that look like joysticks on Android 10 and 11 and would steer by themselves.
+            String name=device.getName()==null?"":device.getName().toLowerCase(java.util.Locale.ROOT);
+            boolean sensor=name.contains("motion sensors")||name.contains("touchpad")||name.contains("imu");
+            boolean pad=(device.isExternal()||padVendor(device.getVendorId()))&&!sensor&&(buttons||stick||keys);
             seen.append(seen.length()==0?"":"; ").append(device.getName()).append(" [").append(Integer.toHexString(sources))
                     .append(device.isExternal()?" external":" internal").append(pad?" pad":"").append(']');
-            if(pad){connected=true;accepted.add(id);}
+            if(pad){connected=true;accepted.add(id);for(int v:padAxes(device,seen))axes.add(v);}
+            // The touchpad of a PlayStation pad (and the Steam Deck's mouse mode) is a pointer of its own:
+            // it would move a cursor and tap the phone.
+            int pointer=android.view.InputDevice.SOURCE_MOUSE|android.view.InputDevice.SOURCE_TOUCHPAD;
+            if(!pad&&(sources&pointer)!=0&&(padVendor(device.getVendorId())||name.contains("touchpad"))&&(device.isExternal()||padVendor(device.getVendorId())))
+                padPointer=true;
         }
+        updatePadPointer();
+        int[] flat=new int[axes.size()];for(int i=0;i<flat.length;++i)flat[i]=axes.get(i);
+        nativeGamepadAxes(flat);
         android.util.Log.i("NFS","Input devices: "+seen);
         // Only these devices may move the guest's stick or press its keys.
         int[] ids=new int[accepted.size()];for(int i=0;i<ids.length;++i)ids[i]=accepted.get(i);
         nativeGamepadDevices(ids);
         if(touchControls!=null)touchControls.setGamepadConnected(connected);
         nativeGamepadConnected(connected);
+    }
+    private static native void nativeGamepadAxes(int[] flat);
+    /** Xbox, PlayStation, Nintendo and Valve: pads even when built in. */
+    private static boolean padVendor(int vendor){return vendor==0x045e||vendor==0x054c||vendor==0x057e||vendor==0x28de;}
+    /**
+     * Where this pad reports LT, RT and the right stick ({id, LT, RT, right X, right Y, flags}, main.cpp
+     * nativeGamepadAxes). Pads with a key layout give LTRIGGER/BRAKE and RTRIGGER/GAS (-1 = those). Without
+     * one the triggers land on a pair of Z/RZ and RX/RY: the pair that only goes 0..1 is the triggers;
+     * if both go -1..1, Sony pads put them on RX/RY (L2/R2 resting at -1), the rest on Z/RZ (as an Xbox pad
+     * under Linux). Otherwise LT would reach the game as the right stick.
+     */
+    private static int[] padAxes(android.view.InputDevice device,StringBuilder log){
+        final int Z=android.view.MotionEvent.AXIS_Z,RZ=android.view.MotionEvent.AXIS_RZ,
+                RX=android.view.MotionEvent.AXIS_RX,RY=android.view.MotionEvent.AXIS_RY;
+        java.util.function.IntFunction<android.view.InputDevice.MotionRange> range=
+                a->device.getMotionRange(a,android.view.InputDevice.SOURCE_JOYSTICK);
+        boolean dedicated=range.apply(android.view.MotionEvent.AXIS_LTRIGGER)!=null||range.apply(android.view.MotionEvent.AXIS_BRAKE)!=null;
+        boolean zPair=range.apply(Z)!=null&&range.apply(RZ)!=null,rPair=range.apply(RX)!=null&&range.apply(RY)!=null;
+        int lt=-1,rt=-1,rx=zPair?Z:rPair?RX:-1,ry=zPair?RZ:rPair?RY:-1;boolean auto=false;
+        if(!dedicated&&zPair&&rPair){
+            boolean zHalf=range.apply(Z).getMin()>-.1f&&range.apply(RZ).getMin()>-.1f,rHalf=range.apply(RX).getMin()>-.1f&&range.apply(RY).getMin()>-.1f;
+            boolean triggersOnR=rHalf&&!zHalf||(!zHalf&&!rHalf&&device.getVendorId()==0x054c);
+            if(triggersOnR){lt=RX;rt=RY;rx=Z;ry=RZ;}else{lt=Z;rt=RZ;rx=RX;ry=RY;}
+            if(!zHalf&&!rHalf)auto=true;   // settled by which pair rests at -1 (main.cpp, PadAxes.autoPair)
+        }else if(dedicated&&!zPair&&rPair){rx=RX;ry=RY;}
+        // Steam Deck under hid-steam: triggers on ABS_HAT2X/HAT2Y, which Android has no name for and numbers
+        // as generic axes after the right touchpad's HAT1X/HAT1Y (right trigger, then left).
+        if(!dedicated&&device.getVendorId()==0x28de){
+            java.util.ArrayList<Integer> generic=new java.util.ArrayList<>();
+            for(int g=android.view.MotionEvent.AXIS_GENERIC_1;g<=android.view.MotionEvent.AXIS_GENERIC_16;g++)if(range.apply(g)!=null)generic.add(g);
+            if(generic.size()>=2){lt=generic.get(generic.size()-1);rt=generic.get(generic.size()-2);}
+        }
+        int flags=auto?4:0;
+        if(device.getVendorId()==0x054c)flags|=(device.hasKeys(android.view.KeyEvent.KEYCODE_BUTTON_A)[0]?2:1)<<3;
+        if(lt>=0&&range.apply(lt).getMin()<-.5f)flags|=1;
+        if(rt>=0&&range.apply(rt).getMin()<-.5f)flags|=2;
+        log.append(" axes LT=").append(lt<0?"LTRIGGER":android.view.MotionEvent.axisToString(lt))
+                .append(" RT=").append(rt<0?"RTRIGGER":android.view.MotionEvent.axisToString(rt))
+                .append(" R=").append(rx<0?"none":android.view.MotionEvent.axisToString(rx)).append(" vendor=").append(Integer.toHexString(device.getVendorId()));
+        return new int[]{device.getId(),lt,rt,rx,ry,flags};
     }
     private final Runnable updateControlMode = new Runnable() {
         @Override public void run() {
@@ -147,8 +200,6 @@ public final class GameActivity extends NativeActivity {
             boolean field=nativeTextFieldActive();
             if(textFieldActive&&!field)hideTyping();
             textFieldActive=field;
-            // Playing on with the pad after a touch revealed the controls hides them again.
-            if(nativeGamepadUsed())touchControls.gamepadUsed();
             if("server.dll".equals(nativeTakeNotice()))showNotice(getString(R.string.lan_title),getString(R.string.lan_server_dll));
             touchControls.postDelayed(this,250);
         }
@@ -343,6 +394,7 @@ public final class GameActivity extends NativeActivity {
         // Only while driving: the game draws its HUD only then.
         if(!touchControls.isEditing()&&touchControls.isRacing()&&!hudMode.isEmpty()&&!hudKey.isEmpty())
             screen.add(getString(R.string.hud_layout)).activate=()->{menu.close();startHudEditing();};
+        screen.add(getString(R.string.pad_buttons)).activate=this::openPadButtons;
         GameMenu.Item style=screen.add(getString(R.string.style_title));
         style.value=()->styleNames[indexOf(styles,touchControls.style())];
         style.left=()->touchControls.setStyle(styles[(indexOf(styles,touchControls.style())+2)%3]);
@@ -432,6 +484,94 @@ public final class GameActivity extends NativeActivity {
         screen.buttons=new String[]{getString(R.string.back)};
         screen.pressed=b->menu.close();
         return screen;
+    }
+    // Physical controller buttons while driving (gamepad_input.h, GamepadInput::Action order): the action's
+    // label and its default button (GamepadInput::Button: A 0, B 1, X 2, Y 3, L1 4, R1 5, L2 6, R2 7,
+    // L3 10, R3 11). Android names the PlayStation pad's cross A, circle B, square X, triangle Y.
+    private static final int[] PAD_ACTIONS={R.string.pad_gas,R.string.pad_brake,R.string.pad_handbrake,R.string.pad_camera,
+            R.string.pad_shift_down,R.string.pad_shift_up,R.string.pad_nitrous,R.string.pad_look_back,R.string.pad_sms,
+            R.string.pad_map,R.string.pad_pause,R.string.pad_engage};
+    // Start 8, Select 9, d-pad up 12, down 13, left 14, right 15.
+    // The last one, Engage, is Enter: into the garage, shop or race under the marker.
+    private static final int[] PAD_DEFAULTS={7,6,1,3,4,5,0,2,15,9,8,12};
+    private static final int[] PAD_BUTTONS={0,1,2,3,4,5,6,7,10,11,8,9,12,13,14,15,-1};   // the order the arrows step through
+    private final int[] padActions=PAD_DEFAULTS.clone();
+    private static native void nativeGamepadActions(int[] buttons);
+    private void loadPadActions(String saved){
+        String[] parts=saved.split(",");
+        int[] loaded=PAD_DEFAULTS.clone();
+        if(parts.length<=PAD_DEFAULTS.length&&!saved.isEmpty())try{   // older saves: the actions added since keep their defaults
+            for(int i=0;i<parts.length;i++){int b=Integer.parseInt(parts[i].trim());for(int known:PAD_BUTTONS)if(known==b)loaded[i]=b;}
+        }catch(NumberFormatException broken){loaded=PAD_DEFAULTS.clone();}
+        System.arraycopy(loaded,0,padActions,0,loaded.length);
+        nativeGamepadActions(padActions);
+    }
+    private void savePadActions(){
+        StringBuilder value=new StringBuilder();
+        for(int b:padActions)value.append(value.length()==0?"":",").append(b);
+        getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putString("pad.actions",value.toString()).apply();
+        nativeGamepadActions(padActions);
+    }
+    /** One button does one thing: taking a button another action has gives that action this one's old button. */
+    private void assignPadButton(int action,int button){
+        if(button>=0)for(int other=0;other<padActions.length;other++)if(other!=action&&padActions[other]==button)padActions[other]=padActions[action];
+        padActions[action]=button;
+        savePadActions();
+    }
+    private String padButtonName(int button){
+        if(button<0)return getString(R.string.pad_none);
+        boolean playstation="playstation".equals(touchControls.style());
+        switch(button){
+            case 0:return playstation?getString(R.string.pad_cross):"A";
+            case 1:return playstation?getString(R.string.pad_circle):"B";
+            case 2:return playstation?getString(R.string.pad_square):"X";
+            case 3:return playstation?getString(R.string.pad_triangle):"Y";
+            case 4:return playstation?"L1":"LB";
+            case 5:return playstation?"R1":"RB";
+            case 6:return playstation?"L2":"LT";
+            case 7:return playstation?"R2":"RT";
+            case 8:return playstation?"Options":"Menu";
+            case 9:return playstation?"Share":"View";
+            case 10:return playstation?"L3":"LS";
+            case 11:return playstation?"R3":"RS";
+            case 12:return getString(R.string.pad_dpad_up);
+            case 13:return getString(R.string.pad_dpad_down);
+            case 14:return getString(R.string.pad_dpad_left);
+            default:return getString(R.string.pad_dpad_right);
+        }
+    }
+    private static native void nativePadCapture(boolean start);
+    private static native int nativePadCaptured();
+    /** Tapping an action waits for the button pressed on the controller (main.cpp, capturePad); Cancel or
+     *  leaving the game stops waiting. */
+    private void capturePadButton(int action){
+        nativePadCapture(true);
+        menu.ask(getString(R.string.pad_press,getString(PAD_ACTIONS[action])),new String[]{getString(R.string.cancel)},0,b->nativePadCapture(false));
+        touchControls.postDelayed(new Runnable(){
+            @Override public void run(){
+                if(!menu.dialogOpen()){nativePadCapture(false);return;}
+                int button=nativePadCaptured();
+                if(button<0){touchControls.postDelayed(this,40);return;}
+                nativePadCapture(false);
+                assignPadButton(action,button);
+                menu.dismissDialog();
+            }
+        },40);
+    }
+    private void openPadButtons(){
+        GameMenu.Screen screen=new GameMenu.Screen(getString(R.string.pad_buttons));
+        for(int a=0;a<PAD_ACTIONS.length;a++){
+            int action=a;
+            GameMenu.Item item=screen.add(getString(PAD_ACTIONS[action]));
+            item.value=()->padButtonName(padActions[action]);
+            item.activate=()->capturePadButton(action);
+            item.left=()->assignPadButton(action,PAD_BUTTONS[(indexOfInt(PAD_BUTTONS,padActions[action])+PAD_BUTTONS.length-1)%PAD_BUTTONS.length]);
+            item.right=()->assignPadButton(action,PAD_BUTTONS[(indexOfInt(PAD_BUTTONS,padActions[action])+1)%PAD_BUTTONS.length]);
+        }
+        screen.add(getString(R.string.pad_defaults)).activate=()->{System.arraycopy(PAD_DEFAULTS,0,padActions,0,PAD_DEFAULTS.length);savePadActions();};
+        screen.buttons=new String[]{getString(R.string.back)};
+        screen.pressed=b->openOptions();
+        menu.open(screen,this::updateTiltSensor);
     }
     private void promptLayoutName(){
         GameMenu.prompt(this,getString(touchControls.isRacing()?R.string.layout_save_driving:R.string.layout_save_menu),
@@ -538,6 +678,7 @@ public final class GameActivity extends NativeActivity {
         frameGenerationFlow=options.getInt("framegen.flow",100);
         gpuTurbo=options.getBoolean("gputurbo.auto",true);
         nativeGpuTurbo(gpuTurbo);
+        loadPadActions(options.getString("pad.actions",""));
         if(frameGenerationReady&&frameGeneration>1)applyFrameGeneration();
         nativeWidescreen(launch.getBooleanExtra("widescreen", GameOptions.get(this, GameOptions.WIDESCREEN).equals("on")));
         String server = launch.getStringExtra("onlineServer");
@@ -559,7 +700,8 @@ public final class GameActivity extends NativeActivity {
         statusWindow = new PopupWindow(status, ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, false);
         statusWindow.setTouchable(false);
-        touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::openOptions);
+        touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::openOptions,
+                ()->menu!=null&&menu.isOpen()||GameMenu.promptOpen);
         menu = new GameMenu(this);
         telemetry = new TelemetryView(this);
         // Tapping the game's text field slides the system keyboard up to type straight into it.
@@ -586,11 +728,22 @@ public final class GameActivity extends NativeActivity {
         controlsWindow.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
         controlsWindow.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
     }
+    private boolean padPointer;
+    /** While a pad's touchpad is paired the game holds the pointer: its swipes and clicks go nowhere
+     *  instead of to the phone (the touch screen is not a pointer and still works). Lost with the
+     *  window's focus (a prompt, the system), taken back when it returns. */
+    private void updatePadPointer(){
+        android.view.View view=getWindow().getDecorView();
+        view.setOnCapturedPointerListener((v,e)->true);
+        if(padPointer&&hasWindowFocus()){if(!view.hasPointerCapture())view.requestPointerCapture();}
+        else if(view.hasPointerCapture())view.releasePointerCapture();
+    }
     public void setStatus(String message) {
         android.util.Log.i("NFSU2", "Status: " + message);
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
+        updatePadPointer();
         if(!focused) {
             if(touchControls!=null)touchControls.releaseAll();
             setTiltKeys(false,false);

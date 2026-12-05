@@ -69,4 +69,29 @@
     <string name="gpu_turbo">GPU ターボ</string>
     <string name="gpu_turbo_auto">自動</string>
     <string name="hud_layout">ゲームの表示を移動</string>
+    <string name="pad_buttons">コントローラーのボタン</string>
+    <string name="pad_gas">アクセル</string>
+    <string name="pad_brake">ブレーキ / バック</string>
+    <string name="pad_handbrake">サイドブレーキ</string>
+    <string name="pad_camera">カメラ切替</string>
+    <string name="pad_shift_down">シフトダウン</string>
+    <string name="pad_shift_up">シフトアップ</string>
+    <string name="pad_nitrous">ニトロ</string>
+    <string name="pad_look_back">後方確認</string>
+    <string name="pad_none">なし</string>
+    <string name="pad_defaults">初期設定に戻す</string>
+    <string name="pad_cross">バツ</string>
+    <string name="pad_circle">マル</string>
+    <string name="pad_square">シカク</string>
+    <string name="pad_triangle">サンカク</string>
+    <string name="pad_press">割り当てるボタンを押してください:
+%1$s</string>
+    <string name="pad_sms">SMS</string>
+    <string name="pad_map">マップ</string>
+    <string name="pad_pause">ポーズ</string>
+    <string name="pad_engage">アクション（ガレージ、ショップ）</string>
+    <string name="pad_dpad_up">十字キー上</string>
+    <string name="pad_dpad_down">十字キー下</string>
+    <string name="pad_dpad_left">十字キー左</string>
+    <string name="pad_dpad_right">十字キー右</string>
 </resources>

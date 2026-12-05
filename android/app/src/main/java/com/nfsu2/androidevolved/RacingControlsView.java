@@ -45,7 +45,10 @@ final class RacingControlsView extends View {
     private boolean racing;
     private boolean lastGameMode;
     private boolean editing;
-    private boolean hiddenByGamepad;
+    // With a physical pad only the menu button shows, for 3 s after the last touch (or while the menu is open).
+    private boolean padMenuShown, padMenuPress;
+    private long padMenuUntil;
+    private final java.util.function.BooleanSupplier menuOpen;
     private boolean gamepadConnected;
     private Control selected;
     private int dragPointer = -1;
@@ -68,8 +71,8 @@ final class RacingControlsView extends View {
             area = new RectF(x, y, x+w, y+h); original=new RectF(area); this.shape=shape; this.icon=icon; this.scan=scan; this.color=color;
         }
     }
-    RacingControlsView(Context context, Keys keys, Runnable textInput, Runnable openOptions) {
-        super(context); this.keys=keys; this.textInput=textInput;
+    RacingControlsView(Context context, Keys keys, Runnable textInput, Runnable openOptions, java.util.function.BooleanSupplier menuOpen) {
+        super(context); this.keys=keys; this.textInput=textInput; this.menuOpen=menuOpen;
         layouts=context.getSharedPreferences("touch_layouts_v1",Context.MODE_PRIVATE);
         style=layouts.getString("style","classic");this.openOptions=openOptions;
         opacity=Math.max(.2f,Math.min(1,layouts.getFloat("controls.opacity",1)));
@@ -111,18 +114,33 @@ final class RacingControlsView extends View {
         if(editing||lastGameMode==driving)return;
         lastGameMode=driving;racing=driving;layoutControls();
     }
-    boolean isDriving() {return racing&&!editing&&!hiddenByGamepad;}
-    /** A physical gamepad is connected: get out of the way until the screen is touched. */
-    /** The pad was used while the controls were showing after a touch: get out of the way again. */
-    void gamepadUsed() {
-        if(!gamepadConnected||hiddenByGamepad||editing)return;
-        releaseAll();hiddenByGamepad=true;invalidate();
-    }
+    boolean isDriving() {return racing&&!editing&&!gamepadConnected;}
+    /** A physical gamepad is connected: only the menu button, shown after a touch. */
     void setGamepadConnected(boolean connected) {
         if(gamepadConnected==connected)return;
         gamepadConnected=connected;
-        hiddenByGamepad=connected&&!editing;
-        releaseAll();
+        releaseAll();padMenuPress=false;
+        if(connected)showPadMenu();
+        else{padMenuShown=false;removeCallbacks(padMenuTimer);}
+        invalidate();
+    }
+    private void showPadMenu() {
+        padMenuUntil=android.os.SystemClock.uptimeMillis()+3000;
+        if(!padMenuShown){padMenuShown=true;invalidate();}
+        removeCallbacks(padMenuTimer);postDelayed(padMenuTimer,250);
+    }
+    private final Runnable padMenuTimer=new Runnable() {
+        @Override public void run() {
+            if(!gamepadConnected){padMenuShown=false;invalidate();return;}
+            long now=android.os.SystemClock.uptimeMillis();
+            if(editing||menuOpen.getAsBoolean())padMenuUntil=now+3000;   // the 3 s count from closing it
+            if(now<padMenuUntil){postDelayed(this,Math.min(250,padMenuUntil-now));return;}
+            padMenuShown=false;padMenuPress=false;invalidate();
+        }
+    };
+    private boolean onPadMenu(float x,float y) {
+        for(Control c:controls)if(c.scan==EDIT){RectF r=new RectF(c.area);r.inset(-8,-8);return r.contains(x/scale,y/scale);}
+        return false;
     }
     private static final int PEDAL_GREY = 0xFF141C26;   // gas and brake: the same dark fill as the round buttons
     private void layoutControls() {
@@ -180,7 +198,12 @@ final class RacingControlsView extends View {
             canvas.saveLayerAlpha(null,60);for(Control c:controls)if(!c.hidden&&!gearsOff(c))drawControl(canvas,c);canvas.restore();
             drawHudEditor(canvas);canvas.restoreToCount(saved);return;
         }
-        if(hiddenByGamepad&&!editing)return;
+        if(gamepadConnected&&!editing) {
+            if(!padMenuShown)return;
+            int padSaved=canvas.save();canvas.scale(scale,scale);
+            for(Control c:controls)if(c.scan==EDIT)drawControl(canvas,c);
+            canvas.restoreToCount(padSaved);return;
+        }
         int saved=canvas.save(); canvas.scale(scale,scale);
         if(!editing&&opacity<1)canvas.saveLayerAlpha(null,Math.round(opacity*255));
         if(editing){canvas.drawColor(0x55000000);drawGrid(canvas);}
@@ -940,8 +963,14 @@ final class RacingControlsView extends View {
         if(hudEditing)return hudTouch(e);
         if(editing)return editTouch(e);
         int action=e.getActionMasked(),index=e.getActionIndex(),id=e.getPointerId(index);
-        if(hiddenByGamepad) {
-            if(action==MotionEvent.ACTION_DOWN){hiddenByGamepad=false;invalidate();}
+        if(gamepadConnected) {   // the pad drives; a touch only brings up the menu button
+            boolean shown=padMenuShown;showPadMenu();
+            if(action==MotionEvent.ACTION_DOWN)padMenuPress=shown&&onPadMenu(e.getX(index),e.getY(index));
+            else if(action==MotionEvent.ACTION_CANCEL)padMenuPress=false;
+            else if(action==MotionEvent.ACTION_UP&&padMenuPress){
+                padMenuPress=false;
+                if(onPadMenu(e.getX(index),e.getY(index))){openOptions.run();performClick();}
+            }
             return true;
         }
         if(action==MotionEvent.ACTION_CANCEL) { releaseAll(); return true; }

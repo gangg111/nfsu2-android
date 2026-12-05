@@ -69,4 +69,29 @@
     <string name="gpu_turbo">Turbo GPU</string>
     <string name="gpu_turbo_auto">Automatico</string>
     <string name="hud_layout">Sposta l’interfaccia di gioco</string>
+    <string name="pad_buttons">Tasti del controller</string>
+    <string name="pad_gas">Acceleratore</string>
+    <string name="pad_brake">Freno / retromarcia</string>
+    <string name="pad_handbrake">Freno a mano</string>
+    <string name="pad_camera">Cambia visuale</string>
+    <string name="pad_shift_down">Scala marcia</string>
+    <string name="pad_shift_up">Sali di marcia</string>
+    <string name="pad_nitrous">Nitro</string>
+    <string name="pad_look_back">Guarda indietro</string>
+    <string name="pad_none">Nessuno</string>
+    <string name="pad_defaults">Ripristina predefiniti</string>
+    <string name="pad_cross">Croce</string>
+    <string name="pad_circle">Cerchio</string>
+    <string name="pad_square">Quadrato</string>
+    <string name="pad_triangle">Triangolo</string>
+    <string name="pad_press">Premi un tasto del controller per:
+%1$s</string>
+    <string name="pad_sms">SMS</string>
+    <string name="pad_map">Mappa</string>
+    <string name="pad_pause">Pausa</string>
+    <string name="pad_engage">Azione (garage, negozio)</string>
+    <string name="pad_dpad_up">Croce su</string>
+    <string name="pad_dpad_down">Croce giù</string>
+    <string name="pad_dpad_left">Croce sinistra</string>
+    <string name="pad_dpad_right">Croce destra</string>
 </resources>

@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <vector>
+#include <map>
 #include <cmath>
 #include <atomic>
 #include <mutex>
@@ -245,6 +246,9 @@ static GamepadInput gamepad;
 static std::mutex gamepadDevicesMutex;
 static std::vector<int32_t> gamepadDevices;
 static std::atomic<bool> gamepadsRemoved{false};
+static std::map<int32_t,std::array<jint,5>> gamepadAxesRaw;   // what Java last said about each pad
+static std::map<int32_t,PadAxes> gamepadAxes;   // per accepted device; guarded by gamepadDevicesMutex
+static PadAxes& padAxesFor(const AInputEvent* event){return gamepadAxes[AInputEvent_getDeviceId(event)];}
 static bool acceptedGamepad(const AInputEvent* event){
     std::lock_guard<std::mutex> lock(gamepadDevicesMutex);
     return std::find(gamepadDevices.begin(),gamepadDevices.end(),AInputEvent_getDeviceId(event))!=gamepadDevices.end();
@@ -277,17 +281,51 @@ static void notePadUse(const AInputEvent* event){
         if(AMotionEvent_getAxisValue(event,axis,0)>.3f){gamepadUsed=true;return;}
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGamepadUsed(JNIEnv*,jclass){return gamepadUsed.exchange(false)?JNI_TRUE:JNI_FALSE;}
+// The overlay waits for a pad button to assign (GameActivity.capturePadButton): -2 not waiting, -1
+// waiting, else the GamepadInput::Button pressed. Pad input meanwhile goes to the capture, not the game.
+static std::atomic<int> padCapture{-2};
+static bool capturePad(const AInputEvent* event){
+    if(padCapture.load()==-2||!acceptedGamepad(event))return false;
+    int found=-1;
+    if(AInputEvent_getType(event)==AINPUT_EVENT_TYPE_KEY){
+        if(AKeyEvent_getAction(event)==AKEY_EVENT_ACTION_DOWN&&AKeyEvent_getRepeatCount(event)==0){
+            std::lock_guard<std::mutex> lock(gamepadDevicesMutex);found=GamepadInput::buttonFor(AKeyEvent_getKeyCode(event),padAxesFor(event).order);
+        }
+    }else{
+        if(!(AInputEvent_getSource(event)&AINPUT_SOURCE_CLASS_JOYSTICK))return true;
+        float left,right;{std::lock_guard<std::mutex> lock(gamepadDevicesMutex);GamepadInput::triggers(event,padAxesFor(event),left,right);}
+        if(left>.6f)found=GamepadInput::L2;else if(right>.6f)found=GamepadInput::R2;
+        // Most pads send the d-pad as the hat axes, not as keys.
+        float hatX=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_HAT_X,0),hatY=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_HAT_Y,0);
+        if(hatX<-.5f)found=GamepadInput::Left;else if(hatX>.5f)found=GamepadInput::Right;
+        else if(hatY<-.5f)found=GamepadInput::Up;else if(hatY>.5f)found=GamepadInput::Down;
+    }
+    if(found>=0){int waiting=-1;padCapture.compare_exchange_strong(waiting,found);}
+    return true;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativePadCapture(JNIEnv*,jclass,jboolean start){padCapture=start==JNI_TRUE?-1:-2;}
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativePadCaptured(JNIEnv*,jclass){int v=padCapture.load();return v>=0?v:-1;}
 static int32_t onInput(android_app*,AInputEvent* event){
     int32_t type=AInputEvent_getType(event);
+    if((type==AINPUT_EVENT_TYPE_KEY||type==AINPUT_EVENT_TYPE_MOTION)&&capturePad(event))return 1;
     gamepad.setKeyEmulation(!guestGamepadInUse());
     if(type==AINPUT_EVENT_TYPE_MOTION){
         if(!acceptedGamepad(event))return 0;
-        bool handled=gamepad.motion(event,guestDrivingControls(),setPadKey);if(handled){notePadUse(event);publishPad();}return handled?1:0;
+        bool handled;{std::lock_guard<std::mutex> lock(gamepadDevicesMutex);handled=gamepad.motion(event,padAxesFor(event),guestDrivingControls(),setPadKey);}if(handled){notePadUse(event);publishPad();}return handled?1:0;
     }
     if(type!=AINPUT_EVENT_TYPE_KEY)return 0;
     // Any key of an accepted pad, whatever source it reports (pads in keyboard
     // mode send KEYBOARD); keys it does not map fall through to the table below.
-    if(acceptedGamepad(event)&&gamepad.key(event,guestDrivingControls(),setPadKey)){notePadUse(event);publishPad();return 1;}
+    bool padKey=false;
+    if(acceptedGamepad(event)){std::lock_guard<std::mutex> lock(gamepadDevicesMutex);padKey=gamepad.key(event,padAxesFor(event),guestDrivingControls(),setPadKey);}
+    if(padKey){notePadUse(event);publishPad();return 1;}
+    // Everything else from a pad stays in the game too (its Xbox/PS/Home button, the touchpad click,
+    // Share, extra buttons): returned unhandled, Android turns pad buttons into Back, Home or the system's
+    // own actions and the pad would drive the phone. Only the volume keys still reach it.
+    if(acceptedGamepad(event)){
+        int32_t code=AKeyEvent_getKeyCode(event);
+        if(code!=AKEYCODE_VOLUME_UP&&code!=AKEYCODE_VOLUME_DOWN&&code!=AKEYCODE_VOLUME_MUTE)return 1;
+    }
     int32_t key=AKeyEvent_getKeyCode(event);unsigned scan=0;
     switch(key){
     case AKEYCODE_DPAD_UP:scan=0xc8;break;case AKEYCODE_DPAD_DOWN:scan=0xd0;break;
@@ -372,7 +410,36 @@ extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
 extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeFrameIntervals(JNIEnv* env,jclass,jintArray out){
     uint32_t values[256];unsigned count=guestFrameIntervals(values,std::min<unsigned>(256u,unsigned(env->GetArrayLength(out))));
     env->SetIntArrayRegion(out,0,jsize(count),reinterpret_cast<const jint*>(values));return jint(count);}
+// The overlay's driving buttons (GameActivity.PAD_ACTIONS order): a GamepadInput::Button per action, -1 none.
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGamepadActions(JNIEnv* env,jclass,jintArray buttons){
+    jint values[GamepadInput::ActionCount];jsize count=std::min<jsize>(env->GetArrayLength(buttons),GamepadInput::ActionCount);
+    env->GetIntArrayRegion(buttons,0,count,values);
+    int mapped[GamepadInput::ActionCount];for(jsize i=0;i<count;++i)mapped[i]=int(values[i]);
+    GamepadInput::setActions(mapped,unsigned(count));
+}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGamepadConnected(JNIEnv*,jclass,jboolean connected){setGuestPadConnected(connected==JNI_TRUE);}
+// Per accepted pad: {device id, left trigger axis, right trigger axis, right stick X, right stick Y, flags}
+// (GameActivity.padAxes; -1 axis: the usual LTRIGGER/BRAKE, RTRIGGER/GAS, or no right stick axis; flags
+// bit 0/1: that trigger rests at -1).
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGamepadAxes(JNIEnv* env,jclass,jintArray flat){
+    jsize count=env->GetArrayLength(flat);std::vector<jint> v(static_cast<size_t>(count));if(count)env->GetIntArrayRegion(flat,0,count,v.data());
+    std::lock_guard<std::mutex> lock(gamepadDevicesMutex);
+    std::map<int32_t,PadAxes> next;std::map<int32_t,std::array<jint,5>> nextRaw;
+    for(jsize i=0;i+5<count;i+=6){
+        PadAxes pad;pad.lt=v[i+1];pad.rt=v[i+2];pad.rx=v[i+3];pad.ry=v[i+4];pad.ltFull=v[i+5]&1;pad.rtFull=(v[i+5]&2)!=0;
+        pad.autoPair=(v[i+5]&4)!=0;pad.order=uint8_t((v[i+5]>>3)&3);
+        auto old=gamepadAxes.find(v[i]);
+        // The same pad described the same way again (a device change notice): keep what was learnt from
+        // its resting axes (armed triggers, the pair found to be the triggers).
+        std::array<jint,5> raw{{v[i+1],v[i+2],v[i+3],v[i+4],v[i+5]}};
+        auto seen=gamepadAxesRaw.find(v[i]);
+        if(old!=gamepadAxes.end()&&seen!=gamepadAxesRaw.end()&&seen->second==raw)pad=old->second;
+        nextRaw[v[i]]=raw;
+        __android_log_print(ANDROID_LOG_INFO,"NFS","Pad %d axes: LT %d RT %d right stick %d/%d flags %d",v[i],pad.lt,pad.rt,pad.rx,pad.ry,v[i+5]);
+        next[v[i]]=pad;
+    }
+    gamepadAxes=std::move(next);gamepadAxesRaw=std::move(nextRaw);
+}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGamepadDevices(JNIEnv* env,jclass,jintArray ids){
     std::vector<int32_t> devices;
     if(ids){jsize count=env->GetArrayLength(ids);devices.resize(size_t(count));if(count)env->GetIntArrayRegion(ids,0,count,devices.data());}
@@ -449,7 +516,7 @@ void android_main(android_app* app) {
         int id = ALooper_pollOnce(active ? (d3d9RequestsSurface()?16:0) : -1, nullptr, &events, reinterpret_cast<void**>(&source));
         if (id >= 0 && source) source->process(app, source);
         if(gamepadsRemoved.exchange(false)){gamepad.releaseAll(setPadKey);publishPad();}
-        gamepad.setKeyEmulation(!guestGamepadInUse());gamepad.refresh(guestDrivingControls(),setPadKey);
+        gamepad.setKeyEmulation(!guestGamepadInUse());if(gamepad.refresh(guestDrivingControls(),setPadKey))publishPad();
         if (app->destroyRequested) break;
         if(guestQuitRequested()&&!host.failed){host.failed=true;ANativeActivity_finish(app->activity);continue;}
         if (!host.resumed || !app->window || host.failed) continue;

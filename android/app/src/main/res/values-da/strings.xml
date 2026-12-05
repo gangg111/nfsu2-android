@@ -69,4 +69,29 @@
     <string name="gpu_turbo">GPU-turbo</string>
     <string name="gpu_turbo_auto">Automatisk</string>
     <string name="hud_layout">Flyt spillets HUD</string>
+    <string name="pad_buttons">Controllerknapper</string>
+    <string name="pad_gas">Speeder</string>
+    <string name="pad_brake">Bremse / bak</string>
+    <string name="pad_handbrake">Håndbremse</string>
+    <string name="pad_camera">Skift kamera</string>
+    <string name="pad_shift_down">Gear ned</string>
+    <string name="pad_shift_up">Gear op</string>
+    <string name="pad_nitrous">Nitro</string>
+    <string name="pad_look_back">Kig bagud</string>
+    <string name="pad_none">Ingen</string>
+    <string name="pad_defaults">Gendan standard</string>
+    <string name="pad_cross">Kryds</string>
+    <string name="pad_circle">Cirkel</string>
+    <string name="pad_square">Firkant</string>
+    <string name="pad_triangle">Trekant</string>
+    <string name="pad_press">Tryk på en controllerknap til:
+%1$s</string>
+    <string name="pad_sms">SMS</string>
+    <string name="pad_map">Kort</string>
+    <string name="pad_pause">Pause</string>
+    <string name="pad_engage">Handling (garage, butik)</string>
+    <string name="pad_dpad_up">D-pad op</string>
+    <string name="pad_dpad_down">D-pad ned</string>
+    <string name="pad_dpad_left">D-pad venstre</string>
+    <string name="pad_dpad_right">D-pad højre</string>
 </resources>

@@ -69,4 +69,29 @@
     <string name="gpu_turbo">GPU 加速</string>
     <string name="gpu_turbo_auto">自動</string>
     <string name="hud_layout">移動遊戲介面</string>
+    <string name="pad_buttons">控制器按鍵</string>
+    <string name="pad_gas">油門</string>
+    <string name="pad_brake">煞車 / 倒車</string>
+    <string name="pad_handbrake">手煞車</string>
+    <string name="pad_camera">切換視角</string>
+    <string name="pad_shift_down">降檔</string>
+    <string name="pad_shift_up">升檔</string>
+    <string name="pad_nitrous">氮氣</string>
+    <string name="pad_look_back">向後看</string>
+    <string name="pad_none">無</string>
+    <string name="pad_defaults">恢復預設</string>
+    <string name="pad_cross">叉</string>
+    <string name="pad_circle">圓圈</string>
+    <string name="pad_square">方塊</string>
+    <string name="pad_triangle">三角</string>
+    <string name="pad_press">請按下控制器按鍵以指定給：
+%1$s</string>
+    <string name="pad_sms">簡訊</string>
+    <string name="pad_map">地圖</string>
+    <string name="pad_pause">暫停</string>
+    <string name="pad_engage">動作（車庫、商店）</string>
+    <string name="pad_dpad_up">方向鍵上</string>
+    <string name="pad_dpad_down">方向鍵下</string>
+    <string name="pad_dpad_left">方向鍵左</string>
+    <string name="pad_dpad_right">方向鍵右</string>
 </resources>

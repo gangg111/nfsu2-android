@@ -69,4 +69,29 @@
     <string name="gpu_turbo">GPU 터보</string>
     <string name="gpu_turbo_auto">자동</string>
     <string name="hud_layout">게임 HUD 이동</string>
+    <string name="pad_buttons">컨트롤러 버튼</string>
+    <string name="pad_gas">가속</string>
+    <string name="pad_brake">브레이크 / 후진</string>
+    <string name="pad_handbrake">핸드브레이크</string>
+    <string name="pad_camera">카메라 전환</string>
+    <string name="pad_shift_down">기어 다운</string>
+    <string name="pad_shift_up">기어 업</string>
+    <string name="pad_nitrous">니트로</string>
+    <string name="pad_look_back">뒤 보기</string>
+    <string name="pad_none">없음</string>
+    <string name="pad_defaults">기본값 복원</string>
+    <string name="pad_cross">엑스</string>
+    <string name="pad_circle">동그라미</string>
+    <string name="pad_square">네모</string>
+    <string name="pad_triangle">세모</string>
+    <string name="pad_press">할당할 컨트롤러 버튼을 누르세요:
+%1$s</string>
+    <string name="pad_sms">SMS</string>
+    <string name="pad_map">지도</string>
+    <string name="pad_pause">일시정지</string>
+    <string name="pad_engage">액션 (차고, 상점)</string>
+    <string name="pad_dpad_up">방향키 위</string>
+    <string name="pad_dpad_down">방향키 아래</string>
+    <string name="pad_dpad_left">방향키 왼쪽</string>
+    <string name="pad_dpad_right">방향키 오른쪽</string>
 </resources>

@@ -69,4 +69,29 @@
     <string name="gpu_turbo">GPU turbo</string>
     <string name="gpu_turbo_auto">Automatic</string>
     <string name="hud_layout">Move game HUD</string>
+    <string name="pad_buttons">Controller buttons</string>
+    <string name="pad_gas">Gas</string>
+    <string name="pad_brake">Brake / reverse</string>
+    <string name="pad_handbrake">Handbrake</string>
+    <string name="pad_camera">Change camera</string>
+    <string name="pad_shift_down">Shift down</string>
+    <string name="pad_shift_up">Shift up</string>
+    <string name="pad_nitrous">Nitrous</string>
+    <string name="pad_look_back">Look back</string>
+    <string name="pad_none">None</string>
+    <string name="pad_defaults">Restore defaults</string>
+    <string name="pad_cross">Cross</string>
+    <string name="pad_circle">Circle</string>
+    <string name="pad_square">Square</string>
+    <string name="pad_triangle">Triangle</string>
+    <string name="pad_press">Press a button on the controller for:
+%1$s</string>
+    <string name="pad_sms">SMS</string>
+    <string name="pad_map">Map</string>
+    <string name="pad_pause">Pause</string>
+    <string name="pad_engage">Action (garage, shop)</string>
+    <string name="pad_dpad_up">D-pad up</string>
+    <string name="pad_dpad_down">D-pad down</string>
+    <string name="pad_dpad_left">D-pad left</string>
+    <string name="pad_dpad_right">D-pad right</string>
 </resources>

@@ -106,6 +106,13 @@ final class GameMenu extends View {
         invalidate();
     }
     void refresh() { invalidate(); }
+    /** Takes the question away without an answer (it was settled elsewhere); the screen under it stays. */
+    void dismissDialog() {
+        dialogText = null; dialogChosen = null; promptField = false;
+        invalidate();
+        if (screen == null) close();
+    }
+    boolean dialogOpen() { return dialogText != null; }
     void close() {
         screen = null; dialogText = null;
         Runnable done = onClose; onClose = null;
@@ -303,6 +310,7 @@ final class GameMenu extends View {
         } else if (item.choice()) {
             // Like the builder and the game: the left arrow goes back, anything else forward.
             if (leftArrow(r).contains(x, r.centerY()) && item.left != null) item.left.run();
+            else if (item.activate != null && !rightArrow(r).contains(x, r.centerY())) item.activate.run();   // a row with both: the arrows step, the rest activates
             else if (item.right != null) item.right.run();
         } else if (item.activate != null) item.activate.run();
         invalidate();
