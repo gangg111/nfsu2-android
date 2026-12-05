@@ -108,7 +108,7 @@ std::wstring pickLosslessDll(HWND owner, const std::wstring& current) {
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return result;
     COMDLG_FILTERSPEC filter{L"Lossless.dll", L"Lossless.dll"};
     dialog->SetFileTypes(1, &filter);
-    std::wstring start = current.empty() ? L"C:\Program Files (x86)\Steam\steamapps\common\Lossless Scaling" : fs::path(current).parent_path().wstring();
+    std::wstring start = current.empty() ? L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling" : fs::path(current).parent_path().wstring();
     ComPtr<IShellItem> folder;
     if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(&folder)))) dialog->SetFolder(folder.Get());
     if (SUCCEEDED(dialog->Show(owner))) {
