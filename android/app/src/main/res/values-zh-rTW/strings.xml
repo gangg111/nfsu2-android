@@ -69,6 +69,7 @@
     <string name="gpu_turbo">GPU 加速</string>
     <string name="gpu_turbo_auto">自動</string>
     <string name="hud_layout">移動遊戲介面</string>
+    <string name="controller_section">控制器</string>
     <string name="pad_buttons">控制器按鍵</string>
     <string name="pad_gas">油門</string>
     <string name="pad_brake">煞車 / 倒車</string>
@@ -94,4 +95,17 @@
     <string name="pad_dpad_down">方向鍵下</string>
     <string name="pad_dpad_left">方向鍵左</string>
     <string name="pad_dpad_right">方向鍵右</string>
+    <string name="rumble">震動</string>
+    <string name="rumble_off">關閉</string>
+    <string name="rumble_auto">自動</string>
+    <string name="rumble_controller">控制器</string>
+    <string name="rumble_phone">手機</string>
+    <string name="rumble_both">控制器 + 手機</string>
+    <string name="rumble_strength">震動強度</string>
+    <string name="rumble_handles">握把震動</string>
+    <string name="rumble_triggers">扳機震動</string>
+    <string name="rumble_adaptive">自適應扳機</string>
+    <string name="pad_speaker">控制器喇叭</string>
+    <string name="pad_speaker_volume">喇叭音量</string>
+    <string name="pad_speaker_on">開</string>
 </resources>

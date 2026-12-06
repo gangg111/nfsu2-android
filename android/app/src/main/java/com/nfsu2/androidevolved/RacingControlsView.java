@@ -963,14 +963,20 @@ final class RacingControlsView extends View {
         if(hudEditing)return hudTouch(e);
         if(editing)return editTouch(e);
         int action=e.getActionMasked(),index=e.getActionIndex(),id=e.getPointerId(index);
-        if(gamepadConnected) {   // the pad drives; a touch only brings up the menu button
+        if(gamepadConnected) {   // the pad drives; a touch brings up the menu button
             boolean shown=padMenuShown;showPadMenu();
             if(action==MotionEvent.ACTION_DOWN)padMenuPress=shown&&onPadMenu(e.getX(index),e.getY(index));
-            else if(action==MotionEvent.ACTION_CANCEL)padMenuPress=false;
+            else if(action==MotionEvent.ACTION_CANCEL){padMenuPress=false;pointerRelease();}
             else if(action==MotionEvent.ACTION_UP&&padMenuPress){
                 padMenuPress=false;
                 if(onPadMenu(e.getX(index),e.getY(index))){openOptions.run();performClick();}
             }
+            // Elsewhere the touch is still the game's mouse: on handhelds with built-in controls (AYANEO)
+            // a tap on the game's text field is the only way to bring up the keyboard for a profile name.
+            if(padMenuPress)return true;
+            if(action==MotionEvent.ACTION_DOWN&&pointerId<0){pointerId=id;pointerTouch(e.getX(index),e.getY(index),0);}
+            else if(action==MotionEvent.ACTION_MOVE&&pointerId>=0){int i=e.findPointerIndex(pointerId);if(i>=0)pointerTouch(e.getX(i),e.getY(i),1);}
+            else if((action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_POINTER_UP)&&id==pointerId){pointerId=-1;pointerTouch(e.getX(index),e.getY(index),2);}
             return true;
         }
         if(action==MotionEvent.ACTION_CANCEL) { releaseAll(); return true; }

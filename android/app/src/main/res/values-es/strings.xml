@@ -69,6 +69,7 @@
     <string name="gpu_turbo">Turbo de GPU</string>
     <string name="gpu_turbo_auto">Automático</string>
     <string name="hud_layout">Mover la interfaz del juego</string>
+    <string name="controller_section">Mando</string>
     <string name="pad_buttons">Botones del mando</string>
     <string name="pad_gas">Acelerar</string>
     <string name="pad_brake">Frenar / marcha atrás</string>
@@ -94,4 +95,17 @@
     <string name="pad_dpad_down">Cruceta abajo</string>
     <string name="pad_dpad_left">Cruceta izquierda</string>
     <string name="pad_dpad_right">Cruceta derecha</string>
+    <string name="rumble">Vibración</string>
+    <string name="rumble_off">Desactivada</string>
+    <string name="rumble_auto">Automática</string>
+    <string name="rumble_controller">Mando</string>
+    <string name="rumble_phone">Teléfono</string>
+    <string name="rumble_both">Mando + teléfono</string>
+    <string name="rumble_strength">Intensidad de vibración</string>
+    <string name="rumble_handles">Vibración de empuñaduras</string>
+    <string name="rumble_triggers">Vibración de gatillos</string>
+    <string name="rumble_adaptive">Gatillos adaptativos</string>
+    <string name="pad_speaker">Altavoz del mando</string>
+    <string name="pad_speaker_volume">Volumen del altavoz</string>
+    <string name="pad_speaker_on">Sí</string>
 </resources>

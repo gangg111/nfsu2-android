@@ -93,6 +93,14 @@ public:
         triggers(event,pad,leftTrigger_,rightTrigger_);
         apply(driving,setKey);return true;
     }
+    // A pad read by the app itself (XboxUsb.java, an Xbox pad on USB whose kernel driver has no rumble):
+    // buttons as bits of Button, axes {left X, left Y, right X, right Y, LT, RT}; the d-pad comes as buttons.
+    template<class SetKey>
+    void raw(uint32_t buttons,const float axes[6],bool driving,SetKey&& setKey){
+        for(unsigned b=0;b<ButtonCount;++b)buttons_[b]=(buttons>>b)&1u;
+        stickX_=axes[0];stickY_=axes[1];rightX_=axes[2];rightY_=axes[3];leftTrigger_=axes[4];rightTrigger_=axes[5];hatX_=hatY_=0;
+        apply(driving,setKey);
+    }
     // The game switched between menus and driving, or started/stopped reading
     // the pad as a joystick: remap whatever is held.
     // Also after the player reassigned the driving buttons. true when it remapped (the joystick the game

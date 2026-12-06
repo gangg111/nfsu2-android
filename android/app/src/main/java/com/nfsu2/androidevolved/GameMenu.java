@@ -67,7 +67,7 @@ final class GameMenu extends View {
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private Screen screen;
-    private int row, pressedButton = -1;
+    private int row, pressedButton = -1, padButton = -1;   // padButton: the lower-right button a pad has selected
     private float scroll, scrollMax, dragStartY, scrollStart; private boolean dragging, sliding;
     // A question on top of the screen (or alone).
     private String dialogText; private String[] dialogButtons; private IntConsumer dialogChosen; private int dialogSelected;
@@ -92,7 +92,7 @@ final class GameMenu extends View {
 
     /** Shows a screen; onClose runs once when the menu is fully closed. */
     void open(Screen screen, Runnable onClose) {
-        this.screen = screen; this.onClose = onClose; row = 0; scroll = 0; pressedButton = -1;
+        this.screen = screen; this.onClose = onClose; row = 0; scroll = 0; pressedButton = -1; padButton = -1;
         invalidate();
     }
     /** The same screen rebuilt (texts in another language): the selected row, scroll and close action stay. */
@@ -186,7 +186,7 @@ final class GameMenu extends View {
         for (int i = 0; i < shown().size(); i++) {
             Item item = shown().get(i);
             RectF r = rowRect(i, scroll);
-            boolean selected = i == row;
+            boolean selected = i == row && padButton < 0;
             if (selected) { fill.setColor(ROW_SELECTED); canvas.drawRoundRect(r, 18, 18, fill); }
             boolean enabled = item.enabled == null || item.enabled.get();
             int color = !enabled ? (selected ? DISABLED_SELECTED : DISABLED) : selected ? LIME : ROW_TEXT;
@@ -206,7 +206,17 @@ final class GameMenu extends View {
             RectF b = button(i);
             fill.setColor(BUTTON_FILL); canvas.drawRoundRect(b, 12, 12, fill);
             line.setColor(BUTTON_BORDER); line.setStrokeWidth(4); canvas.drawRoundRect(inset(b, 2), 12, 12, line);
-            label(canvas, screen.buttons[i], b.centerX(), b.centerY(), 38, i == pressedButton ? LIME : WHITE, true, Paint.Align.CENTER, b.width() - 20);
+            if (i == padButton) { line.setColor(LIME); canvas.drawRoundRect(inset(b, 2), 12, 12, line); }
+            int glyph = i == screen.buttons.length - 1 && padGlyph != null ? padGlyph.getAsInt() : 0;
+            float centre = b.centerX();
+            if (glyph != 0) {   // the pad's back button (B or circle) left of the label, the pair centred
+                text.setTypeface(font(getContext(), true)); text.setTextSize(38);
+                float width = Math.min(b.width() - 90, text.measureText(screen.buttons[i])), icon = 40, gap = 14;
+                float start = b.centerX() - (icon + gap + width) / 2;
+                backGlyph(canvas, glyph, start + icon / 2, b.centerY(), icon / 2);
+                centre = start + icon + gap + width / 2;
+            }
+            label(canvas, screen.buttons[i], centre, b.centerY(), 38, i == pressedButton || i == padButton ? LIME : WHITE, true, Paint.Align.CENTER, b.width() - (glyph != 0 ? 90 : 20));
         }
     }
 
@@ -247,6 +257,20 @@ final class GameMenu extends View {
         canvas.drawLine(cx + s * d, cy, cx + s * d - s * .7f * d, cy - s * .7f, line);
         canvas.drawLine(cx + s * d, cy, cx + s * d - s * .7f * d, cy + s * .7f, line);
     }
+    /** Which back button a connected pad has: 0 none (touch only), 1 Xbox style B, 2 PlayStation circle. */
+    java.util.function.IntSupplier padGlyph;
+    private void backGlyph(Canvas canvas, int glyph, float cx, float cy, float radius) {
+        if (glyph == 2) {   // PlayStation: the pinkish-red circle symbol on a dark button
+            fill.setColor(0xFF1C1C1C); canvas.drawCircle(cx, cy, radius, fill);
+            line.setColor(0xFFFF6E7E); line.setStrokeWidth(radius * .17f); canvas.drawCircle(cx, cy, radius * .5f, line);
+        } else {            // Xbox: a red button with a white B
+            fill.setColor(0xFFE0453A); canvas.drawCircle(cx, cy, radius, fill);
+            // Centred on the letter's own outline: the font is italic and its metrics are not the glyph's.
+            text.setTypeface(font(getContext(), true)); text.setTextSize(radius * 1.35f); text.setColor(WHITE); text.setTextAlign(Paint.Align.LEFT);
+            android.graphics.Rect bounds = new android.graphics.Rect(); text.getTextBounds("B", 0, 1, bounds);
+            canvas.drawText("B", cx - bounds.exactCenterX(), cy - bounds.exactCenterY(), text);
+        }
+    }
     /** The game's volume slider: dark track, green fill, white knob with a dark dot. */
     private void volumeBar(Canvas canvas, RectF area, float fraction) {
         float cy = area.centerY(), h = 20, inner = area.width() - 20;
@@ -257,6 +281,51 @@ final class GameMenu extends View {
         fill.setColor(0xFF464646); canvas.drawCircle(x, cy, 5, fill);
     }
     private static RectF inset(RectF r, float by) { return new RectF(r.left + by, r.top + by, r.right - by, r.bottom - by); }
+
+    // ---- Pad ---------------------------------------------------------------------------------------
+
+    static final int PAD_UP = 1, PAD_DOWN = 2, PAD_LEFT = 4, PAD_RIGHT = 8, PAD_ACCEPT = 16, PAD_BACK = 32;
+    /** One step from a pad: up and down move through the rows and on to the buttons below them, left and
+     *  right change the value (sliders by 5%), accept activates the row or button, back presses the
+     *  screen's last button (Back) or the dialog's safe answer. */
+    void pad(int key) {
+        if (dialogText != null) {
+            if (key == PAD_LEFT) dialogSelected = Math.max(0, dialogSelected - 1);
+            else if (key == PAD_RIGHT) dialogSelected = Math.min(dialogButtons.length - 1, dialogSelected + 1);
+            else if (key == PAD_ACCEPT) choose(dialogSelected);
+            else if (key == PAD_BACK) choose(dialogButtons.length - 1);
+            invalidate(); return;
+        }
+        if (screen == null) return;
+        List<Item> list = shown();
+        if (key == PAD_BACK) { back(); invalidate(); return; }
+        if (padButton >= 0 || list.isEmpty()) {
+            if (padButton < 0) padButton = 0;
+            if (key == PAD_UP) { if (padButton > 0) padButton--; else if (!list.isEmpty()) { padButton = -1; row = list.size() - 1; } }
+            else if (key == PAD_DOWN) { if (padButton < screen.buttons.length - 1) padButton++; }
+            else if (key == PAD_ACCEPT && padButton < screen.buttons.length && screen.pressed != null) { int b = padButton; screen.pressed.accept(b); }
+        } else {
+            Item item = list.get(row);
+            boolean enabled = item.enabled == null || item.enabled.get();
+            if (key == PAD_UP) { if (row > 0) row--; }
+            else if (key == PAD_DOWN) { if (row < list.size() - 1) row++; else if (screen.buttons.length > 0) padButton = 0; }
+            else if (enabled && key == PAD_LEFT) { if (item.amount != null) item.setAmount.accept(item.amount.get() - .05f); else if (item.left != null) item.left.run(); }
+            else if (enabled && key == PAD_RIGHT) { if (item.amount != null) item.setAmount.accept(item.amount.get() + .05f); else if (item.right != null) item.right.run(); }
+            else if (enabled && key == PAD_ACCEPT) { if (item.activate != null) item.activate.run(); else if (item.right != null) item.right.run(); }
+            // Keep the selected row inside the panel.
+            if (screen != null && padButton < 0) {
+                float top = ROW_TOP + row * ROW_H, bottom = top + ROW_H;
+                if (top - scroll < 180) scroll = top - 180;
+                else if (bottom - scroll > PANEL_BOTTOM - 20) scroll = bottom - (PANEL_BOTTOM - 20);
+                scroll = Math.max(0, scroll);
+            }
+        }
+        invalidate();
+    }
+    private void back() {
+        if (screen.buttons.length > 0 && screen.pressed != null) screen.pressed.accept(screen.buttons.length - 1);
+        else close();
+    }
 
     // ---- Touch -------------------------------------------------------------------------------------
 
@@ -272,7 +341,7 @@ final class GameMenu extends View {
             return true;
         }
         if (action == MotionEvent.ACTION_DOWN) {
-            dragging = false; sliding = false; dragStartY = y; scrollStart = scroll; pressedButton = -1;
+            dragging = false; sliding = false; dragStartY = y; scrollStart = scroll; pressedButton = -1; padButton = -1;
             for (int i = 0; i < screen.buttons.length; i++) if (button(i).contains(x, y)) pressedButton = i;
             int hit = rowAt(x, y);
             if (hit >= 0) {

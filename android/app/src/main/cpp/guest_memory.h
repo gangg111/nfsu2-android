@@ -43,6 +43,7 @@ public:
     GuestMemory& operator=(const GuestMemory&) = delete;
     ~GuestMemory() { if (base_ != MAP_FAILED) munmap(base_, size_t(size)); }
     void* base() const { return base_; }
+    const std::map<uint64_t,uint64_t>& committed()const{return committed_;}
     bool readable(uint32_t va,uint64_t bytes)const{
         return accessible(va,bytes,false);
     }

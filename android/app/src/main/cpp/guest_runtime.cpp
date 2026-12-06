@@ -70,7 +70,12 @@ uint32_t g_icall_trace_idx, g_icall_count;
 
 // Defined with guestDrivingControls; guest_modules.inc posts a notice for the player.
 void postGuestNotice(const std::string& text);
-namespace hud_targets{void update();void updateLayout();void requestRebuild();}  // defined after guestPresentedFrames
+namespace hud_targets{void update();void updateLayout();void requestRebuild();
+#ifdef NFS_DIAGNOSTICS
+void hudChangesTick();
+#endif
+}  // defined after guestPresentedFrames
+namespace car_state{void update();}  // defined after guestCarSpeed
 namespace {
 std::atomic<uint32_t> displayWidth{1280},displayHeight{720};
 std::atomic<uint32_t> renderWidth{0},renderHeight{0};
@@ -202,6 +207,7 @@ std::atomic<bool> guestImageLoaded{false};
 std::atomic<bool> guestQuit{false};
 } // namespace
 bool guestQuitRequested(){return guestQuit.load();}
+std::string guestGameRoot(){return hostGameRoot;}
 void advanceDeferredPointer();  // touch press pacing, defined with setGuestPointer
 void applyDisplayResize();
 namespace {
@@ -537,7 +543,11 @@ void d3dDispatch(){
     if(token==0x7e002110u&&result==0){
         presentedFrames.fetch_add(1,std::memory_order_relaxed);
         if(presentedFrames.load(std::memory_order_relaxed)%30==0)hud_targets::update();   // twice a second, while driving
+#ifdef NFS_DIAGNOSTICS
+        if(presentedFrames.load(std::memory_order_relaxed)%30==15)hud_targets::hudChangesTick();   // twice a second, between the updates
+#endif
         hud_targets::updateLayout();   // the HUD zones the player can move, every frame (a few us)
+        car_state::update();   // the player car's gear and the like, for the DualSense triggers
         applyDisplayResize();   // a fold or an unfold: the game changes its mode itself
         {static std::chrono::steady_clock::time_point lastPresent;auto at=std::chrono::steady_clock::now();
          if(lastPresent.time_since_epoch().count()){
@@ -1062,7 +1072,7 @@ extern "C" recomp_func_t recomp_lookup_manual(uint32_t va) {
 extern "C" recomp_func_t recomp_lookup_import(uint32_t va) {
     checkGuestProgress();
     if(va>=soundMethodBase+0x1000&&va<soundMethodBase+0x3000&&!(va%16)){soundToken=va;return soundDispatch;}
-    if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x5000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-4: DirectInput, keyboard, mouse, gamepad
+    if(va>=inputMethodBase+0x1000&&va<inputMethodBase+0x6000&&!(va%16)){inputToken=va;return inputDispatch;}  // kinds 1-5: DirectInput, keyboard, mouse, gamepad, FF effect
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
     if(va>=0x7e001000u&&va<0x7e010000u&&!(va%16)){d3dToken=va;return d3dDispatch;}
     if(va>=0x7d801000u&&va<0x7d803000u&&!(va%16)){d3dToken=va;return d3dDispatch;}   // native D3DX effects
@@ -1283,6 +1293,119 @@ void setGuestPadConnected(bool connected){
     inputPadConnected=connected;if(!connected)inputPad=InputPad{};
 }
 bool guestGamepadInUse(){return inputPadAcquired.load()>0;}
+void guestRumble(float& strong,float& weak){ffRumbleLevels(strong,weak);}
+// The player car's speed in m/s. The game's force feedback update (0x406460, run every frame while a pad
+// with force feedback is acquired, which the emulated pad always is) takes the length of the car's velocity
+// (car+0x70) and keeps it for the next frame at 0x827AAC + player*4, to knock the pad when the speed drops by
+// more than 4 in a frame. A float in the EXE's data section: always mapped, a torn read is harmless.
+float guestCarSpeed(){
+    constexpr uint32_t lastSpeed=0x00827AACu;
+    if(!memory||!memory->readable(lastSpeed,4))return 0;
+    uint32_t v=read32(lastSpeed);float speed;std::memcpy(&speed,&v,4);
+    return std::isfinite(speed)?std::fabs(speed):0.f;
+}
+// The player's car object (CAR). The force feedback update 0x406460 gets it as *ECX, ECX being +0x220 of
+// the player's input controller (class of vtable 0x784FC8, size 0x320, constructor 0x425FC0), which also
+// keeps CAR at +0x2A8 and its pad port at +0x2AC (-1: none). No global points to it, so once per race the
+// committed guest memory is scanned for controllers (a few tens of ms, while the countdown runs) and the
+// one on port 0 whose CAR moves at the speed the game keeps at 0x827AAC is taken. Runs on the render thread
+// after a present, which holds the guest machine, so the committed map does not change meanwhile.
+namespace car_state {
+std::atomic<uint32_t> car{0};
+std::atomic<int> gear{-1},surface{0};
+std::atomic<float> rpm{0},slip{0},throttle{0},speed{-1};
+float vectorLength(uint32_t va){
+    float v[3];for(int i=0;i<3;++i){uint32_t w=read32(va+4*i);std::memcpy(&v[i],&w,4);}
+    float l=std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);return std::isfinite(l)?l:-1.f;
+}
+// A car object: readable, a gear 0..7 at +0x434 and idle-or-more RPM at +0x440 (both seen on the phone).
+bool matches(uint32_t candidate){
+    if(!candidate||!memory->readable(candidate,0x800))return false;
+    uint32_t g=read32(candidate+0x434);uint32_t r=read32(candidate+0x440);float revs;std::memcpy(&revs,&r,4);
+    return g<=7&&std::isfinite(revs)&&revs>=0.f&&revs<20000.f&&vectorLength(candidate+0x70)>=0;
+}
+float readFloat(uint32_t va){uint32_t w=read32(va);float f;std::memcpy(&f,&w,4);return std::isfinite(f)?f:0.f;}
+uint32_t scan(){
+    uint32_t found=0;unsigned controllers=0;
+    for(auto [start,end]:memory->committed()){
+        if(start<0x01000000u||end>GuestMemory::size)continue;   // the heap, not the EXE image
+        auto* words=static_cast<const uint32_t*>(ptr(uint32_t(start),end-start));
+        for(uint64_t i=0,n=(end-start)/4;i<n;++i){
+            if(words[i]!=0x00784FC8u)continue;
+            uint32_t controller=uint32_t(start+i*4);
+            if(!memory->readable(controller,0x2B0))continue;
+            ++controllers;
+            if(read32(controller+0x2AC)!=0)continue;   // the player's pad port
+            uint32_t candidate=read32(controller+0x2A8);
+            if(matches(candidate)){found=candidate;break;}
+        }
+        if(found)break;
+    }
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Car scan: %u controllers, player car %08x",controllers,found);
+    return found;
+}
+void update(){
+    static unsigned lastScan=0;
+    if(!inputDrivingMode.load()){car=0;gear=-1;speed=-1;return;}
+    uint32_t c=car.load();
+    if(c&&!memory->readable(c,0x800))c=0;
+    if(c&&!matches(c))c=0;
+    if(!c){
+        unsigned frame=guestPresentedFrames();
+        if(lastScan&&frame-lastScan<120){gear=-1;return;}   // at most every 2 s
+        lastScan=frame;c=scan();car=c;
+        if(!c){gear=-1;speed=-1;return;}
+    }
+    // Fields found by logging them on the phone while driving (test 62): +0x440 engine RPM (800 idle to
+    // about 7960 on the limiter), +0x418 throttle 0..1, +0x3EC and +0x3F0 slip of the driven wheels (to 0.85
+    // in a burnout, under 0.01 when gripping), +0x394..+0x3A0 the surface under each wheel (1 tarmac, 16 a
+    // rough one), the index the force feedback update 0x406460 turns into road rumble.
+    gear=int(read32(c+0x434));
+    speed=vectorLength(c+0x70);   // m/s, the same length 0x406460 takes
+    rpm=readFloat(c+0x440);
+    throttle=readFloat(c+0x418);
+    slip=std::max(std::fabs(readFloat(c+0x3EC)),std::fabs(readFloat(c+0x3F0)));
+    int rough=0;   // the wheel on the roughest surface, by the game's own rumble strength for it
+    auto strength=[](int type){switch(type){case 8:case 9:return 80;case 10:return 90;case 11:case 16:return 100;case 15:return 40;case 17:return 140;case 13:return 60;default:return 0;}};
+    for(uint32_t at=0x394;at<=0x3A0;at+=4){int type=int(read32(c+at));if(strength(type)>strength(rough))rough=type;}
+    surface=rough;
+}
+}
+// The player's gear: 0 reverse, 1 neutral, 2..7 first to sixth; -1 when not driving. CAR+0x434, written by
+// the car's drivetrain at 0x5F527D and read by the dashboard's gear digit at 0x4C6A6D (which clod44's NFSU2
+// Clutch, MIT, hides; that table reaches it differently, through a pointer our port lays out otherwise).
+int guestCarGear(){return car_state::gear.load();}
+void guestCarState(float out[6]){
+    float own=car_state::speed.load();out[0]=own>=0?own:guestCarSpeed();out[1]=float(car_state::gear.load());out[2]=car_state::rpm.load();
+    out[3]=car_state::throttle.load();out[4]=car_state::slip.load();out[5]=float(car_state::surface.load());
+}
+#ifdef NFS_DIAGNOSTICS
+// Looking for nitrous in CAR: every call (0.2 s while driving) one binary record appended to
+// Download/NFSU2/cardump.bin: header {magic 'CARD', ms, pad buttons, Left Alt key, speed m/s, gear, car,
+// driver, holder} then CAR (0x2000 bytes), its driver (CAR+0x2C, 0x800) and the driver's holder (+8,
+// 0x800), zeros where unreadable. Read offline next to the nitrous presses. Called from the Java thread:
+// it reads only a heap object the render thread has found and checked, best effort.
+std::atomic<uint32_t> guestDumpPadButtons{0};
+void guestDumpCarObject(){
+    static FILE* out=nullptr;static long written=0;static auto start=std::chrono::steady_clock::now();
+    uint32_t car=car_state::car.load();
+    if(!car||!memory->readable(car,0x2000)||written>60l*1024*1024)return;
+    if(!out){out=std::fopen("/sdcard/Download/NFSU2/cardump.bin","wb");if(!out)return;}
+    uint32_t driver=read32(car+0x2C);uint32_t holder=memory->readable(driver,0x10)?read32(driver+8):0;
+    uint32_t keyAlt;{std::lock_guard<std::mutex> lock(inputMutex);keyAlt=inputKeys[0x38];}
+    float speed=car_state::speed.load();uint32_t speedBits;std::memcpy(&speedBits,&speed,4);
+    uint32_t header[9]={0x44524143u,uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count()),
+        guestDumpPadButtons.load(),keyAlt,speedBits,uint32_t(guestCarGear()),car,driver,holder};
+    std::fwrite(header,4,9,out);
+    const uint32_t objects[3]={car,driver,holder},sizes[3]={0x2000,0x800,0x800};
+    for(int k=0;k<3;++k){
+        std::vector<uint32_t> words(sizes[k]/4,0);
+        if(objects[k]&&memory->readable(objects[k],sizes[k]))for(uint32_t i=0;i<words.size();++i)words[i]=read32(objects[k]+i*4);
+        std::fwrite(words.data(),4,words.size(),out);
+    }
+    std::fflush(out);written+=36+0x3000;
+}
+#endif
 // The window's own size decides the render size: Java's display metrics on a foldable can be the other
 // screen's (test 29: a 2520x1080 window got 1638x1476, 75% of the unfolded screen, and the frame was
 // squeezed onto it).
@@ -1423,6 +1546,42 @@ void dumpHud(){
     probes.clear();
 }
 #endif
+#ifdef NFS_DIAGNOSTICS
+// Looking for the start countdown (3, 2, 1, GO), which runs before the driving key map is installed:
+// ten times a second, in or out of driving, the objects of the HUD_* packages whose own hidden bit or
+// type-2 text changes, and the set of HUD_* packages when it changes. At most 1500 lines a session.
+std::unordered_map<uint32_t,uint32_t> hudSeen;   // object -> flags
+std::string hudPackagesSeen;int hudChangeLines=0;
+void hudChanges(int& lines,Reader& r,uint32_t object,int depth,const char* package){
+    for(int guard=0;object&&r.ok&&guard<500;++guard,object=r.u(object+4)){
+        uint32_t hash=r.u(object+0x10),type=r.u(object+0x18),flags=r.u(object+0x1c)&1u;
+        if(!r.ok)return;
+        auto it=hudSeen.find(object);
+        if(it==hudSeen.end())hudSeen[object]=flags;
+        else if(it->second!=flags){it->second=flags;
+            if(hudChangeLines<1500){++hudChangeLines;
+                NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD change %s %08x d%d type=%u %s driving=%d",package,hash,depth,type,flags?"hidden":"shown",int(inputDrivingMode.load()));}}
+        if(type==5&&depth<8)hudChanges(lines,r,r.u(object+0x64),depth+1,package);
+    }
+}
+void hudChangesTick(){
+    if(hudChangeLines>=1500)return;
+    Reader r;uint32_t manager=r.u(0x008384C4u),engine=manager?r.u(manager+8):0;if(!engine)return;
+    std::string packages;int lines=0;
+    for(uint32_t list:{0xe4u,0xf4u})
+        for(uint32_t package=r.u(engine+list),guard=0;r.ok&&package&&guard<64;package=r.u(package+4),++guard){
+            uint32_t name=r.u(package+0x0c);if(!r.ok||!name)break;
+            uint32_t prefix=r.u(name);if(!r.ok)break;
+            char text[40]={};for(int i=0;i<39;++i){uint32_t word=r.u((name+i)&~3u);if(!r.ok)break;char c=char(word>>(8*((name+i)&3u)));if(!c)break;text[i]=c;}
+            packages+=text;packages+=" ";
+            // Only the race HUDs, and not while a level loads (test 68 hung loading a career with this
+            // reading every package ten times a second; a guest lock order, cause not proven).
+            if(prefix==0x5F445548u&&std::strncmp(text,"HUD_World_Loading",17)!=0)hudChanges(lines,r,r.u(package+0x4c),0,text);
+        }
+    if(packages!=hudPackagesSeen&&hudChangeLines<1500){hudPackagesSeen=packages;++hudChangeLines;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","HUD packages now: %s driving=%d",packages.c_str(),int(inputDrivingMode.load()));}
+}
+#endif
 // Only while driving (the driving key map is installed: no level is loading) and only packages named
 // HUD_* (HUD_SingleRace.fng and the other modes' HUDs), twice a second.
 void update(){
@@ -1470,6 +1629,8 @@ void update(){
     std::lock_guard<std::mutex> lock(mutex);minimap=map;engage=enter;hud_targets::envelope=box(envelope,4);menuLeft=left;
 }
 }
+// The phone widget's SMS envelope is on screen (it shows with unread messages), for the DualSense speaker.
+bool guestSmsEnvelopeShown(){std::lock_guard<std::mutex> lock(hud_targets::mutex);return hud_targets::envelope.visible;}
 namespace hud_targets {
 // The player's HUD layout (widescreen.c, "The player's HUD layout"): every frame, while driving, the top
 // elements of the HUD_* packages are sorted into the four corner zones by the box they and their children

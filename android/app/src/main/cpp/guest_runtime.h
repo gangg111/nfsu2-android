@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <vector>
 // Maps the owner's PE data, binds imports, tests lifted code and attempts CRT
@@ -24,6 +26,18 @@ void setGuestPad(const float axes[6],uint32_t buttons,int hatX,int hatY);
 void setGuestPadConnected(bool connected);
 // True while the game has the joystick acquired (then the pad stops emulating keys).
 bool guestGamepadInUse();
+// Force feedback the game plays on the gamepad, as two motor levels 0..1 (strong low, weak high).
+void guestRumble(float& strong,float& weak);
+float guestCarSpeed();
+int guestCarGear();
+// speed m/s, gear (0 R, 1 N, 2.. first; -1 none), RPM, throttle 0..1, driven wheel slip, surface type
+void guestCarState(float out[6]);
+bool guestSmsEnvelopeShown();   // the phone widget's SMS envelope is on screen
+std::string guestGameRoot();     // host folder of the game data (SPEED2.EXE), empty before it loads
+#ifdef NFS_DIAGNOSTICS
+void guestDumpCarObject();
+extern std::atomic<uint32_t> guestDumpPadButtons;   // the USB pad's buttons, for the dump
+#endif
 // Launcher option; only before the guest boots.
 void setGuestWidescreen(bool enabled);
 void setGuestOnlineServer(const std::string& host);

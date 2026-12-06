@@ -42,7 +42,7 @@ const std::array<uint8_t,16> padProductGuid={0x5e,0x04,0x8e,0x02,0,0,0,0,0,0,0x5
 struct PadObject {uint32_t guidData1,offset,type,flags;const char* name;};
 // Offsets are those of c_dfDIJoystick / DIJOYSTATE.
 const PadObject padObjects[]={
-    {0xa36d02e0u,0,0x0002u|(0u<<8),0x100u,"X Axis"},{0xa36d02e1u,4,0x0002u|(1u<<8),0x100u,"Y Axis"},
+    {0xa36d02e0u,0,0x01000002u|(0u<<8),0x101u,"X Axis"},{0xa36d02e1u,4,0x01000002u|(1u<<8),0x101u,"Y Axis"},
     {0xa36d02e2u,8,0x0002u|(2u<<8),0x100u,"Z Axis"},{0xa36d02f4u,12,0x0002u|(3u<<8),0x100u,"X Rotation"},
     {0xa36d02f5u,16,0x0002u|(4u<<8),0x100u,"Y Rotation"},{0xa36d02e3u,20,0x0002u|(5u<<8),0x100u,"Z Rotation"},
     {0xa36d02f2u,32,0x0010u|(0u<<8),0,"Hat Switch"},
@@ -93,6 +93,7 @@ void inputDeviceInstance(uint32_t address,uint32_t kind,uint32_t bytes){
         const char* name="Android Gamepad";
         std::memcpy(ptr(address+40,std::strlen(name)+1),name,std::strlen(name)+1);
         std::memcpy(ptr(address+300,std::strlen(name)+1),name,std::strlen(name)+1);
+        if(bytes>=576)std::memcpy(ptr(address+560,16),padGuid.data(),16);  // guidFFDriver: force feedback present
         if(bytes>=580){*static_cast<uint16_t*>(ptr(address+576,2))=1;*static_cast<uint16_t*>(ptr(address+578,2))=5;}
         return;
     }
@@ -128,6 +129,112 @@ unsigned buildKeyboardActions(uint32_t format){
 void releaseInputObject(uint32_t address){auto found=inputObjects.find(address);if(found==inputObjects.end())return;
     if(--found->second.references)return;heaps->free(GuestHeaps::process,found->second.table);heaps->free(GuestHeaps::process,address);inputObjects.erase(found);
 }
+// Force feedback. The game drives a joystick with FF actuators through IDirectInputEffect objects
+// (kind 5): on a gamepad (DI8DEVTYPE_GAMEPAD) its car update 0x406460 leaves out the wheel forces
+// (spring, constant torque) and plays a 150 ms square on knocks (0x5C9760), periodic road texture
+// by surface (0x5C9FD0, 0x5C9D90) and a speed damper. The host reads the playing effects as two
+// motor levels for the pad or the phone's vibrator.
+struct FfEffect {
+    uint32_t device=0,type=0;  // type: GUID_ConstantForce + n (0 constant, 1 ramp, 2-6 periodic, 7-10 conditions)
+    uint32_t duration=0xffffffffu,gain=10000,startDelay=0,period=0,iterations=1;
+    int32_t magnitude=0,offset=0,rampEnd=0;
+    uint32_t attackLevel=0,attackTime=0,fadeLevel=0,fadeTime=0;bool envelope=false,playing=false;
+    std::chrono::steady_clock::time_point start;
+};
+std::mutex ffMutex;
+std::map<uint32_t,FfEffect> ffEffects;
+uint32_t ffDeviceGain=10000;bool ffActuators=true;
+const uint8_t ffGuidTail[12]={0x33,0x8e,0xd0,0x11,0x9a,0xd0,0x00,0xa0,0xc9,0xa0,0x6e,0x35};
+const std::array<uint8_t,16> effectInterfaceGuid={0xc0,0xf7,0xe1,0xe7,0xd2,0x88,0xd0,0x11,0x9a,0xd0,0x00,0xa0,0xc9,0xa0,0x6e,0x35};
+const char* const ffEffectNames[11]={"Constant Force","Ramp Force","Square","Sine","Triangle","Sawtooth Up",
+    "Sawtooth Down","Spring","Damper","Inertia","Friction"};
+int ffEffectIndex(uint32_t guid){
+    if(!guid||!memory->readable(guid,16)||std::memcmp(ptr(guid+4,12),ffGuidTail,12))return -1;
+    uint32_t data1=read32(guid);return data1>=0x13541c20u&&data1<=0x13541c2au?int(data1-0x13541c20u):-1;
+}
+void writeFfGuid(uint32_t address,uint32_t type){write32(address,0x13541c20u+type);std::memcpy(ptr(address+4,12),ffGuidTail,12);}
+uint32_t ffEffectType(uint32_t type){  // DIEFFECTINFO dwEffType: class and the envelope/condition capabilities
+    return type==0?0x601u:type==1?0x602u:type<7?0x603u:0x3804u;
+}
+// IDirectInputEffect::SetParameters (and CreateEffect with DIEP_ALLPARAMS); caller holds ffMutex.
+bool applyFfParameters(FfEffect& effect,uint32_t parameters,uint32_t flags){
+    if(!parameters||!memory->readable(parameters,52))return false;
+    uint32_t size=read32(parameters);if(size!=52&&size!=56)return false;
+    if(flags&1)effect.duration=read32(parameters+8);
+    if(flags&4)effect.gain=std::min(read32(parameters+16),10000u);
+    if((flags&0x200)&&size==56)effect.startDelay=read32(parameters+52);
+    if(flags&0x80){uint32_t envelope=read32(parameters+40);effect.envelope=envelope&&memory->readable(envelope,20);
+        if(effect.envelope){effect.attackLevel=read32(envelope+4);effect.attackTime=read32(envelope+8);effect.fadeLevel=read32(envelope+12);effect.fadeTime=read32(envelope+16);}}
+    if(flags&0x100){uint32_t bytes=read32(parameters+44),data=read32(parameters+48);
+        if(bytes&&(!data||!memory->readable(data,bytes)))return false;
+        if(effect.type==0&&bytes>=4)effect.magnitude=int32_t(read32(data));
+        else if(effect.type==1&&bytes>=8){effect.magnitude=int32_t(read32(data));effect.rampEnd=int32_t(read32(data+4));}
+        else if(effect.type>=2&&effect.type<=6&&bytes>=16){effect.magnitude=int32_t(std::min(read32(data),10000u));effect.offset=int32_t(read32(data+4));effect.period=read32(data+12);}
+    }
+    return true;
+}
+void startFfEffect(uint32_t self,FfEffect& effect,uint32_t iterations,uint32_t flags){
+    if(flags&1)for(auto& other:ffEffects)if(other.first!=self&&other.second.device==effect.device)other.second.playing=false;  // DIES_SOLO
+    effect.playing=true;effect.iterations=iterations?iterations:1;effect.start=std::chrono::steady_clock::now();
+}
+void logFfEffect(const char* what,const FfEffect& effect){
+    static unsigned lines=0;if(++lines>60&&(lines&255))return;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Force feedback %s: %s magnitude=%d offset=%d period=%u us duration=%u gain=%u fade=%u (%u)",
+        what,effect.type<11?ffEffectNames[effect.type]:"?",effect.magnitude,effect.offset,effect.period,effect.duration,effect.gain,effect.fadeTime,lines);
+}
+// Motor levels 0..1 now: square, sawtooth, constant and ramp on the strong (low) motor, sine and
+// triangle on the weak (high) one; the conditions push against a wheel and have no rumble.
+void ffRumbleLevels(float& strong,float& weak){
+    strong=weak=0;
+    if(inputPadAcquired.load()<=0)return;  // DirectInput stops the effects of an unacquired device
+    std::lock_guard<std::mutex> lock(ffMutex);
+    if(!ffActuators)return;
+    auto now=std::chrono::steady_clock::now();
+    for(auto& [address,effect]:ffEffects){
+        if(!effect.playing||effect.type>6)continue;
+        double t=double(std::chrono::duration_cast<std::chrono::microseconds>(now-effect.start).count())-effect.startDelay;
+        if(t<0)continue;
+        if(effect.duration!=0xffffffffu&&effect.iterations!=0xffffffffu&&t>=double(effect.duration)*effect.iterations){effect.playing=false;continue;}
+        double level=effect.type==0?std::abs(effect.magnitude):effect.type==1?std::max(std::abs(effect.magnitude),std::abs(effect.rampEnd)):
+            std::min(10000.0,double(effect.magnitude)+std::abs(effect.offset));
+        if(effect.envelope){
+            double local=effect.duration==0xffffffffu?t:std::fmod(t,double(std::max(effect.duration,1u)));
+            if(effect.attackTime&&local<effect.attackTime)level=effect.attackLevel+(level-effect.attackLevel)*local/effect.attackTime;
+            else if(effect.fadeTime&&effect.duration!=0xffffffffu&&local>double(effect.duration)-effect.fadeTime)
+                level=level+(effect.fadeLevel-level)*(local-(double(effect.duration)-effect.fadeTime))/effect.fadeTime;
+        }
+        float value=float(std::max(0.0,std::min(1.0,level/10000.0*effect.gain/10000.0*ffDeviceGain/10000.0)));
+        (effect.type==3||effect.type==4?weak:strong)=std::max(effect.type==3||effect.type==4?weak:strong,value);
+    }
+}
+// IDirectInputEffect.
+void effectMethod(uint32_t self,uint32_t method){
+    static constexpr uint32_t args[13]={3,1,1,4,2,3,3,3,1,2,1,1,2};
+    if(method>12){ret(0x80004001,1);return;}
+    std::lock_guard<std::mutex> lock(ffMutex);
+    auto found=ffEffects.find(self);
+    if(found==ffEffects.end()){ret(0x80070015,args[method]);return;}  // device released: DIERR_NOTINITIALIZED
+    auto& effect=found->second;
+    switch(method){
+    case 3:ret(0,4);return;
+    case 4:if(!arg(1)){ret(diInvalid,2);return;}writeFfGuid(arg(1),effect.type);ret(0,2);return;
+    case 5:{uint32_t parameters=arg(1),flags=arg(2);if(!parameters||!memory->writable(parameters,52)){ret(diInvalid,3);return;}
+        if(flags&1)write32(parameters+8,effect.duration);if(flags&4)write32(parameters+16,effect.gain);ret(0,3);return;}
+    case 6:{uint32_t flags=arg(2);if(!applyFfParameters(effect,arg(1),flags)){ret(diInvalid,3);return;}
+        if(flags&0x20000000u)startFfEffect(self,effect,1,0);
+        logFfEffect(flags&0x20000000u?"update+start":"update",effect);ret(0,3);return;}
+    case 7:startFfEffect(self,effect,arg(1),arg(2));logFfEffect("start",effect);ret(0,3);return;
+    case 8:effect.playing=false;ret(0,1);return;
+    case 9:{if(!arg(1)){ret(diInvalid,2);return;}bool playing=effect.playing;
+        if(playing&&effect.duration!=0xffffffffu&&effect.iterations!=0xffffffffu){
+            auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-effect.start).count();
+            if(double(elapsed)>=double(effect.startDelay)+double(effect.duration)*effect.iterations)playing=effect.playing=false;}
+        write32(arg(1),playing?1:0);ret(0,2);return;}
+    case 10:ret(0,1);return;
+    case 11:effect.playing=false;ret(0,1);return;
+    default:ret(0x80004001,args[method]);return;
+    }
+}
 // IDirectInputDevice8 methods whose joystick behaviour differs from the
 // keyboard/mouse path. Returns false for the shared ones (Acquire, cooperative
 // level, device info, ...).
@@ -148,13 +255,14 @@ bool joystickMethod(InputObject& object,uint32_t self,uint32_t method){
     };
     switch(method){
     case 3:{uint32_t output=arg(1);if(!output||read32(output)!=44){ret(diInvalid,2);return true;}
-        std::memset(ptr(output+4,40),0,40);write32(output+4,1);write32(output+8,0x10215);
-        write32(output+12,6);write32(output+16,10);write32(output+20,1);ret(0,2);return true;}
+        std::memset(ptr(output+4,40),0,40);write32(output+4,0x101);write32(output+8,0x10215);   // DIDC_ATTACHED|DIDC_FORCEFEEDBACK
+        write32(output+12,6);write32(output+16,10);write32(output+20,1);write32(output+24,1000);write32(output+28,1000);ret(0,2);return true;}
     case 4:{uint32_t callback=arg(1),context=arg(2),flags=arg(3);if(!callback){ret(diInvalid,4);return true;}
         uint32_t instance=allocate(316);
         try{for(auto& entry:padObjects){
             uint32_t category=flags&0x1f;
             if(category&&!(entry.type&category))continue;
+            if((flags&0x01000000u)&&!(entry.type&0x01000000u))continue;  // DIDFT_FFACTUATOR
             write32(instance,316);fillObject(instance,entry);
             if(!callGuest(callback,{instance,context}))break;
         }}catch(...){heaps->free(GuestHeaps::process,instance);throw;}
@@ -168,6 +276,12 @@ bool joystickMethod(InputObject& object,uint32_t self,uint32_t method){
             else write32(header+16,object.bufferSize);ret(0,3);return true;}
         if(property==2){if(size!=20){ret(diInvalid,3);return true;}if(method==5)write32(header+16,0);ret(method==6&&read32(header+16)?0x80004001:0,3);return true;}
         if(property==9){if(size!=20){ret(diInvalid,3);return true;}if(method==5)write32(header+16,0);ret(0,3);return true;}
+        if(property==7||property==8){if(size!=20||how){ret(diInvalid,3);return true;}   // DIPROP_FFGAIN, DIPROP_FFLOAD
+            std::lock_guard<std::mutex> lock(ffMutex);
+            if(property==8){if(method==6){ret(0x80070005,3);return true;}write32(header+16,0);ret(0,3);return true;}
+            if(method==6){if(read32(header+16)>10000){ret(diInvalid,3);return true;}ffDeviceGain=read32(header+16);
+                NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Force feedback gain %u",ffDeviceGain);}
+            else write32(header+16,ffDeviceGain);ret(0,3);return true;}
         if(property!=4&&property!=5&&property!=6){ret(0x80004001,3);return true;}
         if(size!=(property==4?24u:20u)){ret(diInvalid,3);return true;}
         std::vector<unsigned> axes;
@@ -243,11 +357,45 @@ bool joystickMethod(InputObject& object,uint32_t self,uint32_t method){
         if(!output||(read32(output)!=316&&read32(output)!=280)){ret(diInvalid,4);return true;}
         int found=objectFor(how,objectId);if(found<0){ret(0x80070002,4);return true;}
         fillObject(output,padObjects[found]);ret(0,4);return true;}
-    case 19:ret(0,4);return true;   // EnumEffects: no force feedback
+    case 18:{uint32_t guid=arg(1),parameters=arg(2),output=arg(3);   // CreateEffect
+        if(!output){ret(0x80004003,5);return true;}write32(output,0);if(arg(4)){ret(0x80040110,5);return true;}
+        int type=ffEffectIndex(guid);if(type<0){ret(0x80040154,5);return true;}   // DIERR_DEVICENOTREG
+        FfEffect effect;effect.device=self;effect.type=uint32_t(type);
+        {std::lock_guard<std::mutex> lock(ffMutex);if(parameters&&!applyFfParameters(effect,parameters,0x3ffu)){ret(diInvalid,5);return true;}}
+        uint32_t created=createInputObject(5);
+        {std::lock_guard<std::mutex> lock(ffMutex);ffEffects[created]=effect;}
+        logFfEffect("created",effect);write32(output,created);ret(0,5);return true;}
+    case 19:case 20:{   // EnumEffects(callback, context, type) / GetEffectInfo(info, guid)
+        auto fill=[&](uint32_t info,uint32_t type){
+            if(read32(info)!=292)return false;std::memset(ptr(info+4,288),0,288);
+            writeFfGuid(info+4,type);write32(info+20,ffEffectType(type));write32(info+24,0x3ff);write32(info+28,0x3ff);
+            std::memcpy(ptr(info+32,std::strlen(ffEffectNames[type])+1),ffEffectNames[type],std::strlen(ffEffectNames[type])+1);return true;};
+        if(method==20){int type=ffEffectIndex(arg(2));if(!arg(1)){ret(diInvalid,3);return true;}
+            if(type<0){ret(0x80040154,3);return true;}ret(fill(arg(1),uint32_t(type))?0:diInvalid,3);return true;}
+        uint32_t callback=arg(1),context=arg(2),wanted=arg(3)&0xff;if(!callback){ret(diInvalid,4);return true;}
+        uint32_t info=allocate(292);
+        try{for(uint32_t type=0;type<11;++type){
+            if(wanted&&(ffEffectType(type)&0xff)!=wanted)continue;
+            write32(info,292);fill(info,type);if(!callGuest(callback,{info,context}))break;
+        }}catch(...){heaps->free(GuestHeaps::process,info);throw;}
+        heaps->free(GuestHeaps::process,info);ret(0,4);return true;}
+    case 21:{if(!arg(1)){ret(diInvalid,2);return true;}   // GetForceFeedbackState
+        std::lock_guard<std::mutex> lock(ffMutex);bool any=false,playing=false;
+        for(auto& entry:ffEffects)if(entry.second.device==self){any=true;playing|=entry.second.playing;}
+        write32(arg(1),(any?0u:1u)|(playing?0u:2u)|(ffActuators?0x10u:0x20u)|0x40u);ret(0,2);return true;}
+    case 22:{uint32_t command=arg(1);   // SendForceFeedbackCommand
+        std::lock_guard<std::mutex> lock(ffMutex);
+        if(command&3)for(auto& entry:ffEffects)if(entry.second.device==self)entry.second.playing=false;  // RESET, STOPALL
+        if(command&0x10)ffActuators=true;if(command&0x20)ffActuators=false;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Force feedback command %x",command);ret(0,2);return true;}
+    case 23:{uint32_t callback=arg(1),context=arg(2);if(!callback){ret(diInvalid,4);return true;}
+        std::vector<uint32_t> mine;{std::lock_guard<std::mutex> lock(ffMutex);for(auto& entry:ffEffects)if(entry.second.device==self)mine.push_back(entry.first);}
+        for(uint32_t effect:mine)if(!callGuest(callback,{effect,context}))break;
+        ret(0,4);return true;}
     case 25:ret(object.acquired?0:diNotAcquired,1);return true;
     case 29:ret(0x80004001,4);return true;
     case 30:ret(0x80004001,4);return true;
-    case 16:case 17:case 18:case 20:case 21:case 22:case 23:case 24:case 26:case 27:case 28:case 31:{
+    case 16:case 17:case 24:case 26:case 27:case 28:case 31:{
         // Argument counts including `this`, for the stdcall cleanup.
         static constexpr uint32_t args[32]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,4,5,0,3,2,2,4,2,0,5,5,5,0,0,2};
         ret(0x80004001,args[method]);return true;}
@@ -306,27 +454,31 @@ void inputDispatch(){
     if(method==0){
         if(!arg(2)){ret(0x80004003,3);return;}write32(arg(2),0);
         std::array<uint8_t,16> unknown={0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
-        if(!inputGuidEquals(arg(1),kind==1?input8Guid:device8Guid)&&!inputGuidEquals(arg(1),unknown)){ret(0x80004002,3);return;}
+        if(!inputGuidEquals(arg(1),kind==1?input8Guid:kind==5?effectInterfaceGuid:device8Guid)&&!inputGuidEquals(arg(1),unknown)){ret(0x80004002,3);return;}
         ++object.references;write32(arg(2),self);ret(0,3);return;
     }
     if(method==1){ret(++object.references,1);return;}
     if(method==2){uint32_t refs=--object.references;if(!refs){if(kind==4&&object.acquired)--inputPadAcquired;
+        if(kind==4||kind==5){std::lock_guard<std::mutex> lock(ffMutex);
+            if(kind==5)ffEffects.erase(self);else for(auto& entry:ffEffects)if(entry.second.device==self)entry.second.playing=false;}
         heaps->free(GuestHeaps::process,object.table);heaps->free(GuestHeaps::process,self);inputObjects.erase(found);}ret(refs,1);return;}
     if(kind==1){
         switch(method){
         case 3:{uint32_t output=arg(2);if(!output){ret(0x80004003,4);return;}write32(output,0);
             uint32_t device=inputGuidEquals(arg(1),keyboardGuid)?2:inputGuidEquals(arg(1),mouseGuid)?3:inputGuidEquals(arg(1),padGuid)?4:0;
-            if(device==4){std::lock_guard<std::mutex> lock(inputMutex);if(!inputPadConnected)device=0;}
-            if(inputGuidEquals(arg(1),padGuid))NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","DirectInput CreateDevice gamepad: %s",device?"created":"not connected");
+            if(inputGuidEquals(arg(1),padGuid))NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","DirectInput CreateDevice gamepad: created");
             if(arg(3)){ret(0x80040110,4);return;}if(!device){ret(0x80070002,4);return;}
             write32(output,createInputObject(device));ret(0,4);return;}
         case 4:{uint32_t type=arg(1),callback=arg(2),context=arg(3),flags=arg(4);
             if(!callback||flags&~0x70111u){ret(diInvalid,5);return;}
+            // The gamepad is always there, resting until a real one connects: the game looks for controllers
+            // only at start, and a Bluetooth pad often wakes up later (test 52: 73 s after start, so the game
+            // had no joystick and sent no force feedback). Its force feedback also drives the phone's vibrator.
             bool pad;{std::lock_guard<std::mutex> lock(inputMutex);pad=inputPadConnected;}
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","DirectInput EnumDevices type=%u flags=%x gamepad=%d",type,flags,int(pad));
             uint32_t instance=allocate(580);
             try{for(uint32_t device:{2u,3u,4u}){
-                if(device==4&&(!pad||(flags&0x100u)))continue;  // no force feedback
+                if(device!=4&&(flags&0x100u))continue;  // only the gamepad has force feedback
                 uint32_t deviceType=device==2?0x13:device==3?0x12:0x15;
                 uint32_t deviceClass=device==2?3:device==3?2:4;
                 if(type!=0&&(type!=1||device==4)&&type!=deviceClass&&(type&0xff)!=deviceType)continue;
@@ -336,7 +488,7 @@ void inputDispatch(){
                 if(!proceed)break;
             }}catch(...){heaps->free(GuestHeaps::process,instance);throw;}
             heaps->free(GuestHeaps::process,instance);ret(0,5);return;}
-        case 5:{if(inputGuidEquals(arg(1),padGuid)){std::lock_guard<std::mutex> lock(inputMutex);ret(inputPadConnected?0:1,2);return;}
+        case 5:{if(inputGuidEquals(arg(1),padGuid)){ret(0,2);return;}
             ret(inputGuidEquals(arg(1),keyboardGuid)||inputGuidEquals(arg(1),mouseGuid)?0:0x80070002,2);return;}
         case 7:ret(arg(2)==0x800?0:diInvalid,3);return;
         case 9:{uint32_t format=arg(2),callback=arg(3),context=arg(4),flags=arg(5);
@@ -356,6 +508,7 @@ void inputDispatch(){
         default:throw GuestStop("DirectInput interface method pending: "+std::to_string(method));
         }
     }
+    if(kind==5){effectMethod(self,method);return;}
     if(kind==4&&joystickMethod(object,self,method))return;
     if(method==14){keyboardMouseObjectInfo(kind);return;}
     switch(method){

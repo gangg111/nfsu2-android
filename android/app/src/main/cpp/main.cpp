@@ -303,11 +303,71 @@ static bool capturePad(const AInputEvent* event){
     if(found>=0){int waiting=-1;padCapture.compare_exchange_strong(waiting,found);}
     return true;
 }
+// The Xbox pad the app reads over USB itself (XboxUsb.java): same path as an Android pad, capture included.
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_UsbPad_nativeUsbPad(JNIEnv* env,jclass,jint buttons,jfloatArray values){
+    float axes[6]{};if(values&&env->GetArrayLength(values)>=6)env->GetFloatArrayRegion(values,0,6,axes);
+    static uint32_t held=0;uint32_t pressed=uint32_t(buttons)&~held;held=uint32_t(buttons);
+#ifdef NFS_DIAGNOSTICS
+    guestDumpPadButtons=held;
+#endif
+    if(padCapture.load()!=-2){
+        int found=-1;
+        for(unsigned b=0;b<GamepadInput::ButtonCount&&found<0;++b)if(pressed>>b&1u)found=int(b);
+        if(found<0&&axes[4]>.6f)found=GamepadInput::L2;else if(found<0&&axes[5]>.6f)found=GamepadInput::R2;
+        if(found>=0){int waiting=-1;padCapture.compare_exchange_strong(waiting,found);}
+        return;
+    }
+    if(pressed||std::fabs(axes[0])>.5f||std::fabs(axes[1])>.5f||axes[4]>.3f||axes[5]>.3f)gamepadUsed=true;
+    gamepad.setKeyEmulation(!guestGamepadInUse());
+    {std::lock_guard<std::mutex> lock(gamepadDevicesMutex);gamepad.raw(uint32_t(buttons),axes,guestDrivingControls(),setPadKey);}
+    publishPad();
+}
+// The overlay driven by a pad Android reads: its Xbox/PS/Home button (BUTTON_MODE) always reaches the
+// overlay (opens or closes it); while the overlay is open the pad's d-pad, left stick, A and B drive it
+// instead of the game. GameActivity polls the held state every tick: 1 up, 2 down, 4 left, 8 right,
+// 16 accept, 32 back, 64 the guide button.
+static std::atomic<bool> padMenu{false};
+static std::atomic<uint32_t> padMenuKeys{0},padMenuAxes{0};
+static bool padMenuInput(const AInputEvent* event){
+    if(!acceptedGamepad(event))return false;
+    bool open=padMenu.load();
+    if(AInputEvent_getType(event)==AINPUT_EVENT_TYPE_KEY){
+        int32_t code=AKeyEvent_getKeyCode(event),action=AKeyEvent_getAction(event);
+        uint32_t bit=0;
+        if(code==AKEYCODE_BUTTON_MODE)bit=64;
+        else if(open){
+            int button;{std::lock_guard<std::mutex> lock(gamepadDevicesMutex);button=GamepadInput::buttonFor(code,padAxesFor(event).order);}
+            switch(code){case AKEYCODE_DPAD_UP:bit=1;break;case AKEYCODE_DPAD_DOWN:bit=2;break;
+                case AKEYCODE_DPAD_LEFT:bit=4;break;case AKEYCODE_DPAD_RIGHT:bit=8;break;case AKEYCODE_BACK:bit=32;break;default:break;}
+            if(button==GamepadInput::A)bit=16;else if(button==GamepadInput::B)bit=32;
+        }
+        if(bit){if(action==AKEY_EVENT_ACTION_DOWN)padMenuKeys|=bit;else if(action==AKEY_EVENT_ACTION_UP)padMenuKeys&=~bit;return true;}
+        return open;
+    }
+    if(!open)return false;
+    if(AInputEvent_getSource(event)&AINPUT_SOURCE_CLASS_JOYSTICK){
+        float x=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_X,0),y=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_Y,0);
+        float hatX=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_HAT_X,0),hatY=AMotionEvent_getAxisValue(event,AMOTION_EVENT_AXIS_HAT_Y,0);
+        uint32_t bits=0;
+        if(y<-.6f||hatY<-.5f)bits|=1;if(y>.6f||hatY>.5f)bits|=2;
+        if(x<-.6f||hatX<-.5f)bits|=4;if(x>.6f||hatX>.5f)bits|=8;
+        padMenuAxes=bits;
+    }
+    return true;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativePadMenu(JNIEnv*,jclass,jboolean open){
+    bool now=open==JNI_TRUE;
+    if(padMenu.exchange(now)==now)return;
+    if(now){{std::lock_guard<std::mutex> lock(gamepadDevicesMutex);gamepad.releaseAll(setPadKey);}publishPad();}   // nothing stays held in the game
+    else{padMenuKeys&=64u;padMenuAxes=0;}
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativePadMenuState(JNIEnv*,jclass){return jint(padMenuKeys.load()|padMenuAxes.load());}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativePadCapture(JNIEnv*,jclass,jboolean start){padCapture=start==JNI_TRUE?-1:-2;}
 extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativePadCaptured(JNIEnv*,jclass){int v=padCapture.load();return v>=0?v:-1;}
 static int32_t onInput(android_app*,AInputEvent* event){
     int32_t type=AInputEvent_getType(event);
     if((type==AINPUT_EVENT_TYPE_KEY||type==AINPUT_EVENT_TYPE_MOTION)&&capturePad(event))return 1;
+    if((type==AINPUT_EVENT_TYPE_KEY||type==AINPUT_EVENT_TYPE_MOTION)&&padMenuInput(event))return 1;
     gamepad.setKeyEmulation(!guestGamepadInUse());
     if(type==AINPUT_EVENT_TYPE_MOTION){
         if(!acceptedGamepad(event))return 0;
@@ -418,6 +478,21 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
     GamepadInput::setActions(mapped,unsigned(count));
 }
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGamepadConnected(JNIEnv*,jclass,jboolean connected){setGuestPadConnected(connected==JNI_TRUE);}
+// The game's force feedback as motor levels: strong (low) in bits 8..15, weak (high) in 0..7, 0..255.
+extern "C" JNIEXPORT jint JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeRumble(JNIEnv*,jclass){
+    float strong,weak;guestRumble(strong,weak);
+    return jint(std::lround(strong*255.f))<<8|jint(std::lround(weak*255.f));
+}
+// The player car for the DualSense triggers (guestCarState); in diagnostic builds it also logs
+// the driving object's changing fields every 2 s while driving.
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeCarState(JNIEnv* env,jclass,jfloatArray values){
+#ifdef NFS_DIAGNOSTICS
+    static auto last=std::chrono::steady_clock::now();
+    if(guestDrivingControls()&&std::chrono::steady_clock::now()-last>std::chrono::milliseconds(200)){last=std::chrono::steady_clock::now();guestDumpCarObject();}
+#endif
+    float state[6];guestCarState(state);
+    if(values&&env->GetArrayLength(values)>=6)env->SetFloatArrayRegion(values,0,6,state);
+}
 // Per accepted pad: {device id, left trigger axis, right trigger axis, right stick X, right stick Y, flags}
 // (GameActivity.padAxes; -1 axis: the usual LTRIGGER/BRAKE, RTRIGGER/GAS, or no right stick axis; flags
 // bit 0/1: that trigger rests at -1).

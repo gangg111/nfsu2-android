@@ -69,6 +69,7 @@
     <string name="gpu_turbo">GPU turbo</string>
     <string name="gpu_turbo_auto">Automatic</string>
     <string name="hud_layout">Move game HUD</string>
+    <string name="controller_section">Controller</string>
     <string name="pad_buttons">Controller buttons</string>
     <string name="pad_gas">Gas</string>
     <string name="pad_brake">Brake / reverse</string>
@@ -94,4 +95,17 @@
     <string name="pad_dpad_down">D-pad down</string>
     <string name="pad_dpad_left">D-pad left</string>
     <string name="pad_dpad_right">D-pad right</string>
+    <string name="rumble">Vibration</string>
+    <string name="rumble_off">Off</string>
+    <string name="rumble_auto">Auto</string>
+    <string name="rumble_controller">Controller</string>
+    <string name="rumble_phone">Phone</string>
+    <string name="rumble_both">Controller + phone</string>
+    <string name="rumble_strength">Vibration strength</string>
+    <string name="rumble_handles">Handle vibration</string>
+    <string name="rumble_triggers">Trigger vibration</string>
+    <string name="rumble_adaptive">Adaptive triggers</string>
+    <string name="pad_speaker">Pad speaker</string>
+    <string name="pad_speaker_volume">Speaker volume</string>
+    <string name="pad_speaker_on">On</string>
 </resources>

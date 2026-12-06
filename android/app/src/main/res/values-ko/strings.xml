@@ -69,6 +69,7 @@
     <string name="gpu_turbo">GPU 터보</string>
     <string name="gpu_turbo_auto">자동</string>
     <string name="hud_layout">게임 HUD 이동</string>
+    <string name="controller_section">컨트롤러</string>
     <string name="pad_buttons">컨트롤러 버튼</string>
     <string name="pad_gas">가속</string>
     <string name="pad_brake">브레이크 / 후진</string>
@@ -94,4 +95,17 @@
     <string name="pad_dpad_down">방향키 아래</string>
     <string name="pad_dpad_left">방향키 왼쪽</string>
     <string name="pad_dpad_right">방향키 오른쪽</string>
+    <string name="rumble">진동</string>
+    <string name="rumble_off">끄기</string>
+    <string name="rumble_auto">자동</string>
+    <string name="rumble_controller">컨트롤러</string>
+    <string name="rumble_phone">휴대폰</string>
+    <string name="rumble_both">컨트롤러 + 휴대폰</string>
+    <string name="rumble_strength">진동 세기</string>
+    <string name="rumble_handles">손잡이 진동</string>
+    <string name="rumble_triggers">트리거 진동</string>
+    <string name="rumble_adaptive">적응형 트리거</string>
+    <string name="pad_speaker">컨트롤러 스피커</string>
+    <string name="pad_speaker_volume">스피커 볼륨</string>
+    <string name="pad_speaker_on">켜기</string>
 </resources>

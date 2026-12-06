@@ -110,7 +110,7 @@ public final class GameActivity extends NativeActivity {
      * Pads in "keyboard" mode report only KEYBOARD but still have gamepad buttons.
      */
     private void updateGamepads() {
-        boolean connected=false;padPointer=false;
+        boolean connected=false;padPointer=false;int glyph=0;
         java.util.ArrayList<Integer> accepted=new java.util.ArrayList<>(),axes=new java.util.ArrayList<>();
         StringBuilder seen=new StringBuilder();
         for(int id:android.view.InputDevice.getDeviceIds()) {
@@ -133,7 +133,7 @@ public final class GameActivity extends NativeActivity {
             boolean pad=(device.isExternal()||padVendor(device.getVendorId()))&&!sensor&&(buttons||stick||keys);
             seen.append(seen.length()==0?"":"; ").append(device.getName()).append(" [").append(Integer.toHexString(sources))
                     .append(device.isExternal()?" external":" internal").append(pad?" pad":"").append(']');
-            if(pad){connected=true;accepted.add(id);for(int v:padAxes(device,seen))axes.add(v);}
+            if(pad){connected=true;accepted.add(id);glyph=device.getVendorId()==0x054c?2:Math.max(glyph,1);for(int v:padAxes(device,seen))axes.add(v);}
             // The touchpad of a PlayStation pad (and the Steam Deck's mouse mode) is a pointer of its own:
             // it would move a cursor and tap the phone.
             int pointer=android.view.InputDevice.SOURCE_MOUSE|android.view.InputDevice.SOURCE_TOUCHPAD;
@@ -147,9 +147,15 @@ public final class GameActivity extends NativeActivity {
         // Only these devices may move the guest's stick or press its keys.
         int[] ids=new int[accepted.size()];for(int i=0;i<ids.length;++i)ids[i]=accepted.get(i);
         nativeGamepadDevices(ids);
+        if(rumble!=null)rumble.setPads(ids);
+        // The Xbox pad the app reads over USB itself is no Android input device any more.
+        if(xboxUsb!=null&&xboxUsb.active()||dualSenseUsb!=null&&dualSenseUsb.active())connected=true;
+        if(dualSenseUsb!=null&&dualSenseUsb.active())glyph=2;else if(xboxUsb!=null&&xboxUsb.active())glyph=1;
+        padGlyph=glyph;if(menu!=null)menu.refresh();
         if(touchControls!=null)touchControls.setGamepadConnected(connected);
         nativeGamepadConnected(connected);
     }
+    private int padGlyph;   // the back button the overlay shows: 0 none, 1 Xbox B, 2 PlayStation circle
     private static native void nativeGamepadAxes(int[] flat);
     /** Xbox, PlayStation, Nintendo and Valve: pads even when built in. */
     private static boolean padVendor(int vendor){return vendor==0x045e||vendor==0x054c||vendor==0x057e||vendor==0x28de;}
@@ -222,6 +228,59 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeGpuTurbo(boolean automatic);
     // GPU turbo (gpu_turbo.h): the GPU at its top clock while frames come late, back to the governor after.
     private boolean gpuTurbo=true;
+    // The game's force feedback (nativeRumble) on the controller, the phone or both.
+    private Rumble rumble;
+    private XboxUsb xboxUsb;
+    private DualSenseUsb dualSenseUsb;
+    private int rumbleMode=Rumble.AUTO;
+    private float rumbleStrength=1f,rumbleHandles=1f,rumbleTriggers=.2f,rumbleAdaptive=.6f,padSpeaker=1f;
+    private boolean padSpeakerOn=true;
+    private static native int nativeRumble();
+    // speed m/s, gear (0 R, 1 N, 2.. first; -1 none), RPM, throttle 0..1, driven wheel slip, surface type
+    private static native void nativeCarState(float[] values);
+    private final float[] carState=new float[6];
+    private final Runnable rumbleTick=new Runnable(){
+        @Override public void run(){
+            if(!foreground||touchControls==null||rumble==null)return;
+            padMenuTick();
+            boolean paused=menu!=null&&menu.isOpen()||GameMenu.promptOpen;
+            // Off still updates: the DualSense adaptive triggers have their own setting.
+            if(paused)rumble.stop();
+            else {nativeCarState(carState);rumble.update(nativeRumble(),rumbleMode,rumbleStrength,nativeDrivingControls(),carState);}
+            touchControls.postDelayed(this,33);
+        }
+    };
+    private static native void nativePadMenu(boolean open);
+    private static native int nativePadMenuState();
+    private int padNavHeld,padGuideSeen;private long padNavNext;
+    /** The overlay from a pad (main.cpp padMenuInput for pads Android reads, UsbPad.deliver for ours): the
+     *  Xbox/PS button opens or closes it, the d-pad or left stick moves (held: repeats), A accepts, B goes
+     *  back. While it is open the pads' input goes to it and the game sees them at rest. */
+    private void padMenuTick(){
+        boolean open=menu!=null&&menu.isOpen()&&!GameMenu.promptOpen;
+        UsbPad.menuOpen=open;nativePadMenu(open);
+        int state=nativePadMenuState()|(UsbPad.menuState&~64);   // USB guide presses come counted (guidePresses)
+        int pressed=state&~padNavHeld;padNavHeld=state;
+        int presses=UsbPad.guidePresses.get();if(presses!=padGuideSeen){padGuideSeen=presses;pressed|=64;}
+        // After a button capture the captured button is still down: nothing counts until all are let go.
+        if(padNavMute){pressed=0;if(state==0)padNavMute=false;}
+        if(menu==null||UsbPad.capturing||GameMenu.promptOpen)return;
+        if((pressed&64)!=0){if(menu.isOpen())menu.close();else openOptions();return;}
+        if(!menu.isOpen())return;
+        if((pressed&GameMenu.PAD_ACCEPT)!=0){menu.pad(GameMenu.PAD_ACCEPT);return;}
+        if((pressed&GameMenu.PAD_BACK)!=0){menu.pad(GameMenu.PAD_BACK);return;}
+        long now=android.os.SystemClock.uptimeMillis();int dirs=state&15;
+        if((pressed&15)!=0){menu.pad(Integer.lowestOneBit(pressed&15));padNavNext=now+400;}
+        else if(dirs!=0&&now>=padNavNext){menu.pad(Integer.lowestOneBit(dirs));padNavNext=now+110;}
+    }
+    private static boolean padNavMute;
+    private static void padCapture(boolean start){UsbPad.capturing=start;if(!start)padNavMute=true;nativePadCapture(start);}
+    private void saveRumble(){
+        getSharedPreferences("touch_layouts_v1",MODE_PRIVATE).edit().putInt("rumble.mode",rumbleMode).putFloat("rumble.strength",rumbleStrength)
+                .putFloat("rumble.handles",rumbleHandles).putFloat("rumble.triggers",rumbleTriggers).putFloat("rumble.adaptive",rumbleAdaptive).putFloat("pad.speaker",padSpeaker).putBoolean("pad.speaker.on",padSpeakerOn).apply();
+        DualSenseUsb.speakerVolume(padSpeakerOn?padSpeaker:0);
+        if(rumble!=null){rumble.setPeaks(rumbleHandles,rumbleTriggers);rumble.setAdaptive(rumbleAdaptive);}
+    }
 
     // Frame generation (Lossless Scaling's LSFG, lsfg_bridge.cpp): the player copies their own Lossless.dll
     // into the game folder. N frames out per game frame, so the game is held at the screen's rate / N for
@@ -394,7 +453,16 @@ public final class GameActivity extends NativeActivity {
         // Only while driving: the game draws its HUD only then.
         if(!touchControls.isEditing()&&touchControls.isRacing()&&!hudMode.isEmpty()&&!hudKey.isEmpty())
             screen.add(getString(R.string.hud_layout)).activate=()->{menu.close();startHudEditing();};
-        screen.add(getString(R.string.pad_buttons)).activate=this::openPadButtons;
+        screen.add(getString(R.string.controller_section)).activate=this::openController;
+        GameMenu.Item vibration=screen.add(getString(R.string.rumble));
+        int[] rumbleNames={R.string.rumble_off,R.string.rumble_auto,R.string.rumble_controller,R.string.rumble_phone,R.string.rumble_both};
+        vibration.value=()->getString(rumbleNames[rumbleMode]);
+        vibration.left=()->{rumbleMode=(rumbleMode+Rumble.MODES-1)%Rumble.MODES;saveRumble();};
+        vibration.right=()->{rumbleMode=(rumbleMode+1)%Rumble.MODES;saveRumble();};
+        GameMenu.Item vibrationStrength=screen.add(getString(R.string.rumble_strength));
+        vibrationStrength.visible=()->rumbleMode!=Rumble.OFF;
+        vibrationStrength.amount=()->(rumbleStrength-.2f)/.8f;   // 20% to 100%
+        vibrationStrength.setAmount=v->{rumbleStrength=.2f+.8f*Math.max(0,Math.min(1,v));saveRumble();};
         GameMenu.Item style=screen.add(getString(R.string.style_title));
         style.value=()->styleNames[indexOf(styles,touchControls.style())];
         style.left=()->touchControls.setStyle(styles[(indexOf(styles,touchControls.style())+2)%3]);
@@ -545,18 +613,50 @@ public final class GameActivity extends NativeActivity {
     /** Tapping an action waits for the button pressed on the controller (main.cpp, capturePad); Cancel or
      *  leaving the game stops waiting. */
     private void capturePadButton(int action){
-        nativePadCapture(true);
-        menu.ask(getString(R.string.pad_press,getString(PAD_ACTIONS[action])),new String[]{getString(R.string.cancel)},0,b->nativePadCapture(false));
+        padCapture(true);
+        menu.ask(getString(R.string.pad_press,getString(PAD_ACTIONS[action])),new String[]{getString(R.string.cancel)},0,b->padCapture(false));
         touchControls.postDelayed(new Runnable(){
             @Override public void run(){
-                if(!menu.dialogOpen()){nativePadCapture(false);return;}
+                if(!menu.dialogOpen()){padCapture(false);return;}
                 int button=nativePadCaptured();
                 if(button<0){touchControls.postDelayed(this,40);return;}
-                nativePadCapture(false);
+                padCapture(false);
                 assignPadButton(action,button);
                 menu.dismissDialog();
             }
         },40);
+    }
+    /** Everything about physical pads in one section: the button map, and the per-pad vibration controls
+     *  that show only while such a pad is connected (handles and triggers, DualSense adaptive triggers). */
+    private void openController(){
+        GameMenu.Screen screen=new GameMenu.Screen(getString(R.string.controller_section));
+        screen.add(getString(R.string.pad_buttons)).activate=this::openPadButtons;
+        // Per-motor power, shown while a pad with motors is connected (Xbox One / Series style: handles and triggers).
+        GameMenu.Item handles=screen.add(getString(R.string.rumble_handles));
+        handles.visible=()->(rumbleMode==Rumble.AUTO||rumbleMode==Rumble.CONTROLLER||rumbleMode==Rumble.BOTH)&&rumble!=null&&rumble.padHasMotors();
+        handles.amount=()->rumbleHandles;
+        handles.setAmount=v->{rumbleHandles=Math.max(0,Math.min(1,v));saveRumble();};
+        GameMenu.Item triggers=screen.add(getString(R.string.rumble_triggers));
+        triggers.visible=()->(rumbleMode==Rumble.AUTO||rumbleMode==Rumble.CONTROLLER||rumbleMode==Rumble.BOTH)&&rumble!=null&&rumble.padHasTriggers();
+        triggers.amount=()->rumbleTriggers;
+        triggers.setAmount=v->{rumbleTriggers=Math.max(0,Math.min(1,v));saveRumble();};
+        // DualSense adaptive triggers (resistance and shake), independent of the vibration mode; empty bar: off.
+        GameMenu.Item adaptive=screen.add(getString(R.string.rumble_adaptive));
+        adaptive.visible=()->rumble!=null&&rumble.padHasAdaptiveTriggers();
+        adaptive.amount=()->rumbleAdaptive;
+        adaptive.setAmount=v->{rumbleAdaptive=Math.max(0,Math.min(1,v));saveRumble();};
+        // The DualSense speaker (the game's SMS sound), while its audio stream is ours; empty bar: silent.
+        GameMenu.Item speaker=screen.add(getString(R.string.pad_speaker));
+        speaker.visible=()->dualSenseUsb!=null&&dualSenseUsb.hasHaptics();
+        speaker.value=()->getString(padSpeakerOn?R.string.pad_speaker_on:R.string.telemetry_off);
+        speaker.left=speaker.right=()->{padSpeakerOn=!padSpeakerOn;saveRumble();};
+        GameMenu.Item volume=screen.add(getString(R.string.pad_speaker_volume));
+        volume.visible=()->padSpeakerOn&&dualSenseUsb!=null&&dualSenseUsb.hasHaptics();
+        volume.amount=()->padSpeaker;
+        volume.setAmount=v->{padSpeaker=Math.max(0,Math.min(1,v));saveRumble();};
+        screen.buttons=new String[]{getString(R.string.back)};
+        screen.pressed=b->openOptions();
+        menu.open(screen,this::updateTiltSensor);
     }
     private void openPadButtons(){
         GameMenu.Screen screen=new GameMenu.Screen(getString(R.string.pad_buttons));
@@ -570,7 +670,7 @@ public final class GameActivity extends NativeActivity {
         }
         screen.add(getString(R.string.pad_defaults)).activate=()->{System.arraycopy(PAD_DEFAULTS,0,padActions,0,PAD_DEFAULTS.length);savePadActions();};
         screen.buttons=new String[]{getString(R.string.back)};
-        screen.pressed=b->openOptions();
+        screen.pressed=b->openController();
         menu.open(screen,this::updateTiltSensor);
     }
     private void promptLayoutName(){
@@ -677,6 +777,15 @@ public final class GameActivity extends NativeActivity {
         frameGenerationPerformance=options.getBoolean("framegen.performance",false);
         frameGenerationFlow=options.getInt("framegen.flow",100);
         gpuTurbo=options.getBoolean("gputurbo.auto",true);
+        rumbleMode=Math.max(0,Math.min(Rumble.MODES-1,options.getInt("rumble.mode",Rumble.AUTO)));
+        rumbleStrength=options.getFloat("rumble.strength",1f);
+        rumbleHandles=options.getFloat("rumble.handles",1f);rumbleTriggers=options.getFloat("rumble.triggers",.2f);
+        rumbleAdaptive=options.getFloat("rumble.adaptive",.6f);
+        padSpeaker=options.getFloat("pad.speaker",1f);padSpeakerOn=options.getBoolean("pad.speaker.on",true);
+        DualSenseUsb.speakerVolume(padSpeakerOn?padSpeaker:0);
+        xboxUsb=new XboxUsb(this,this::updateGamepads);
+        dualSenseUsb=new DualSenseUsb(this,this::updateGamepads);
+        rumble=new Rumble(this,xboxUsb,dualSenseUsb);rumble.setPeaks(rumbleHandles,rumbleTriggers);rumble.setAdaptive(rumbleAdaptive);
         nativeGpuTurbo(gpuTurbo);
         loadPadActions(options.getString("pad.actions",""));
         if(frameGenerationReady&&frameGeneration>1)applyFrameGeneration();
@@ -703,6 +812,7 @@ public final class GameActivity extends NativeActivity {
         touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::openOptions,
                 ()->menu!=null&&menu.isOpen()||GameMenu.promptOpen);
         menu = new GameMenu(this);
+        menu.padGlyph=()->padGlyph;
         telemetry = new TelemetryView(this);
         // Tapping the game's text field slides the system keyboard up to type straight into it.
         // The game treats a click on its text field as confirming it, so that tap is kept from the game:
@@ -784,7 +894,10 @@ public final class GameActivity extends NativeActivity {
         updateTiltSensor();
         if(inputManager!=null)inputManager.unregisterInputDeviceListener(gamepadListener);
         if (statusWindow != null) statusWindow.dismiss();
-        if (touchControls != null) {touchControls.removeCallbacks(updateControlMode);touchControls.releaseAll();}
+        if (touchControls != null) {touchControls.removeCallbacks(updateControlMode);touchControls.removeCallbacks(rumbleTick);touchControls.releaseAll();}
+        if (rumble != null) rumble.stop();
+        if (xboxUsb != null) xboxUsb.stop();
+        if (dualSenseUsb != null) dualSenseUsb.stop();
         if (controlsWindow != null) controlsWindow.dismiss();
         super.onPause();
     }
@@ -795,7 +908,10 @@ public final class GameActivity extends NativeActivity {
         holdLanBroadcasts(true);
         updateTiltSensor();
         if(inputManager!=null){inputManager.registerInputDeviceListener(gamepadListener,null);updateGamepads();}
-        if(touchControls!=null) {touchControls.removeCallbacks(updateControlMode);touchControls.post(updateControlMode);}
+        if(xboxUsb!=null)xboxUsb.start();
+        if(dualSenseUsb!=null)dualSenseUsb.start();
+        if(touchControls!=null) {touchControls.removeCallbacks(updateControlMode);touchControls.post(updateControlMode);
+            touchControls.removeCallbacks(rumbleTick);touchControls.post(rumbleTick);}
         if(telemetry!=null){telemetry.removeCallbacks(telemetrySample);telemetry.post(telemetrySample);}
         boolean allowed = Build.VERSION.SDK_INT >= 30
                 ? Environment.isExternalStorageManager()
