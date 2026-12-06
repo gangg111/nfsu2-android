@@ -108,4 +108,17 @@
     <string name="pad_speaker">Controllerluidspreker</string>
     <string name="pad_speaker_volume">Luidsprekervolume</string>
     <string name="pad_speaker_on">Aan</string>
+    <string name="roam_title">Vrij rijden met anderen</string>
+    <string name="roam_off">Uit</string>
+    <string name="roam_state">Verbinding</string>
+    <string name="roam_nobody">Niemand in de buurt</string>
+    <string name="roam_players">Spelers in de buurt: %d</string>
+    <string name="roam_waiting">Start als je door de stad rijdt</string>
+    <string name="roam_queued">Server vol: %1$d in de rij van %2$d</string>
+    <string name="roam_removed">De server heeft deze speler verwijderd</string>
+    <string name="roam_renamed">De server heeft deze naam afgenomen</string>
+    <string name="roam_cars">Auto\'s van andere spelers</string>
+    <string name="roam_session">Spelers in de sessie</string>
+    <string name="roam_cars_ghost">Geesten</string>
+    <string name="roam_cars_solid">Vast</string>
 </resources>

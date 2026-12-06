@@ -107,4 +107,17 @@
     <string name="pad_speaker">Głośnik pada</string>
     <string name="pad_speaker_volume">Głośność głośnika</string>
     <string name="pad_speaker_on">Wł.</string>
+    <string name="roam_title">Jazda z innymi po mieście</string>
+    <string name="roam_off">Wyłączona</string>
+    <string name="roam_state">Połączenie</string>
+    <string name="roam_nobody">Nikogo w pobliżu</string>
+    <string name="roam_players">Graczy w pobliżu: %d</string>
+    <string name="roam_waiting">Ruszy, gdy wjedziesz do miasta</string>
+    <string name="roam_queued">Serwer pełny: %1$d. w kolejce z %2$d</string>
+    <string name="roam_removed">Serwer usunął tego gracza</string>
+    <string name="roam_renamed">Serwer odebrał tę nazwę</string>
+    <string name="roam_cars">Auta innych graczy</string>
+    <string name="roam_session">Gracze w sesji</string>
+    <string name="roam_cars_ghost">Duchy</string>
+    <string name="roam_cars_solid">Stałe</string>
 </resources>

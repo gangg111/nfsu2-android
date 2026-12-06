@@ -108,4 +108,17 @@
     <string name="pad_speaker">컨트롤러 스피커</string>
     <string name="pad_speaker_volume">스피커 볼륨</string>
     <string name="pad_speaker_on">켜기</string>
+    <string name="roam_title">다른 플레이어와 자유 주행</string>
+    <string name="roam_off">끄기</string>
+    <string name="roam_state">연결</string>
+    <string name="roam_nobody">근처에 아무도 없음</string>
+    <string name="roam_players">근처 플레이어: %d</string>
+    <string name="roam_waiting">도시에서 달리면 시작됩니다</string>
+    <string name="roam_queued">서버 가득 참: %2$d명 중 %1$d번째</string>
+    <string name="roam_removed">서버가 이 플레이어를 제거했습니다</string>
+    <string name="roam_renamed">서버가 이 이름을 회수했습니다</string>
+    <string name="roam_cars">다른 플레이어의 차</string>
+    <string name="roam_session">세션 플레이어</string>
+    <string name="roam_cars_ghost">유령</string>
+    <string name="roam_cars_solid">실체</string>
 </resources>

@@ -13,9 +13,11 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <thread>
 
-std::string onlineServer="eahub.eu";
+std::string onlineServer="nfsu2.xyz";
 namespace net {
 constexpr uint32_t socketError=0xffffffffu,invalidSocket=0xffffffffu;
 constexpr uint32_t wsaEinval=10022,wsaEwouldblock=10035,wsaEnotsock=10038,wsaEfault=10014,wsaEmsgsize=10040,
@@ -24,7 +26,8 @@ constexpr char localHostName[]="nfsu2-android";
 // icmp: a Windows raw ICMP socket (ping) on an unprivileged Linux ping socket; see icmpReceive.
 struct Socket{int fd;bool guestNonBlocking=false,connecting=false,icmp=false;uint16_t icmpId=0;uint32_t recvTimeout=0,sendTimeout=0;std::set<std::string> peersLogged;
     struct Counter{uint32_t sentPackets=0,sentBytes=0,receivedPackets=0,receivedBytes=0;};
-    std::map<std::string,Counter> traffic;std::chrono::steady_clock::time_point nextSummary{};};
+    std::map<std::string,Counter> traffic;std::chrono::steady_clock::time_point nextSummary{};
+    int vnet=0;};  // nfsu2.xyz: the virtual socket (vnet::socks), 0 = a host socket
 std::map<uint32_t,Socket> sockets;
 uint32_t nextHandle=0x1000,startups=0,hostent=0;
 
@@ -195,6 +198,320 @@ bool endsWith(const std::string& value,const std::string& suffix){
 }
 }  // namespace net
 
+// ---- nfsu2.xyz: the game's online mode on the server's virtual LAN switch --------------------------------------
+// nfsu2.xyz (the upstream web port's server) hosts its EA Nation stand-in at 10.77.0.1 on a virtual LAN that only its
+// WebSocket switch reaches (wss://nfsu2.xyz/lan, RoamLink.java, shared with free roam). While the online server is
+// nfsu2.xyz every guest socket is virtual, as in the web port (runtime/web/net_lan.c): a socketpair whose guest end is
+// Socket::fd, so the blocking, select and recv code above works unchanged; its bridge end is the switch's side.
+//   TCP: SYN -> SYNACK | RST, then DATA in order, FIN, RST; the WebSocket is reliable and ordered, so nothing is
+//        retransmitted. The pump thread reads what the guest wrote (DATA frames, EOF -> FIN) and writes what came in.
+//   UDP: sendto builds a frame at once; a datagram that came in sits in the bridge as [ip 4][port 2 BE][payload].
+//   ICMP: a raw socket's echo goes out as is; replies come back with an IPv4 header, as on Windows; echo requests to
+//        us are answered here.
+// Frames: [kind, 0, 0, 0, src u32, dst u32, sport u16, dport u16] big-endian, then [op, ttl, 0, 0, conn id u32 LE].
+extern "C" {
+uint32_t nfs_xyz_vip(void);
+uint32_t nfs_xyz_mask(void);
+int nfs_xyz_send_frame(uint8_t* frame,int len);
+void nfs_xyz_online_want(int on);
+void nfs_vnet_frame(const uint8_t* frame,int len);
+void nfs_vnet_link(uint32_t vip);
+}
+namespace vnet {
+constexpr uint8_t kindUdp=3,kindTcp=4,kindIcmp=5;
+constexpr uint8_t udpData=0,tcpSyn=1,tcpSynAck=2,tcpRst=3,tcpData=4,tcpFin=5;
+constexpr int frameHeader=16,lanHeader=8,maxData=1472-lanHeader,dgramHeader=6;
+constexpr uint32_t onlineHost=0x0A4D0001u;  // 10.77.0.1
+enum State{Idle,SynSent,Established,Refused,TimedOut,Reset};
+struct VSock{
+    int kind=0;  // SOCK_STREAM, SOCK_DGRAM, or 3 for raw ICMP
+    int bridge=-1;
+    uint16_t port=0;bool bound=false;
+    State state=Idle;uint32_t rip=0;uint16_t rport=0;uint32_t cid=0;uint64_t deadline=0;
+    bool finOut=false,rxFin=false,shutOut=false,guestClosed=false;std::string in;
+    bool hasPeer=false;uint32_t peerIp=0;uint16_t peerPort=0;  // UDP connect
+};
+std::mutex mu;
+std::map<int,VSock> socks;
+int nextId=1,wakeFd=-1;
+bool active=false;  // the online server is nfsu2.xyz (fixed at the first WSAStartup)
+std::thread pump;
+struct Stats{uint64_t tcpOut=0,tcpIn=0,bytesOut=0,bytesIn=0,udpOut=0,udpIn=0,udpNoPort=0,refused=0,timedOut=0,resets=0,full=0,offline=0;}stats;
+
+uint64_t nowUs(){return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+void put32(uint8_t* p,uint32_t v){p[0]=uint8_t(v>>24);p[1]=uint8_t(v>>16);p[2]=uint8_t(v>>8);p[3]=uint8_t(v);}
+uint32_t get32(const uint8_t* p){return uint32_t(p[0])<<24|uint32_t(p[1])<<16|uint32_t(p[2])<<8|p[3];}
+std::string ipText(uint32_t ip){char b[16];std::snprintf(b,sizeof b,"%u.%u.%u.%u",ip>>24,(ip>>16)&255u,(ip>>8)&255u,ip&255u);return b;}
+void wake(){if(wakeFd>=0){uint64_t one=1;(void)!::write(wakeFd,&one,sizeof one);}}
+bool broadcast(uint32_t ip){uint32_t mask=nfs_xyz_mask(),vip=nfs_xyz_vip();return ip==0xffffffffu||(mask&&vip&&ip==((vip&mask)|~mask));}
+bool local(uint32_t ip){return (ip>>24)==127||(ip&&ip==nfs_xyz_vip());}
+// One frame to the switch; waits up to waitMs while the writer's queue is full. False when it did not go.
+bool send(uint8_t kind,uint32_t dst,uint16_t sport,uint16_t dport,uint8_t op,uint32_t cid,const void* data,size_t n,int waitMs){
+    uint8_t f[frameHeader+lanHeader+maxData];
+    if(n>size_t(maxData))return false;
+    f[0]=kind;f[1]=f[2]=f[3]=0;put32(f+4,0);put32(f+8,dst);
+    f[12]=uint8_t(sport>>8);f[13]=uint8_t(sport);f[14]=uint8_t(dport>>8);f[15]=uint8_t(dport);
+    f[16]=op;f[17]=64;f[18]=f[19]=0;f[20]=uint8_t(cid);f[21]=uint8_t(cid>>8);f[22]=uint8_t(cid>>16);f[23]=uint8_t(cid>>24);
+    if(n)std::memcpy(f+frameHeader+lanHeader,data,n);
+    for(int waited=0;;waited+=2){
+        int r=nfs_xyz_send_frame(f,int(frameHeader+lanHeader+n));
+        if(r==1)return true;
+        if(r<0){++stats.offline;return false;}
+        if(waited>=waitMs){++stats.full;return false;}
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+// A datagram into a bridge: [ip][port][payload]; dropped when the guest has not read the last ones.
+void deliver(VSock& v,uint32_t ip,uint16_t port,const uint8_t* p,size_t n){
+    if(v.bridge<0)return;
+    std::vector<uint8_t> d(dgramHeader+n);put32(d.data(),ip);d[4]=uint8_t(port>>8);d[5]=uint8_t(port);
+    if(n)std::memcpy(d.data()+dgramHeader,p,n);
+    ::send(v.bridge,d.data(),d.size(),MSG_DONTWAIT|MSG_NOSIGNAL);
+}
+// UDP to this host itself (its own address, loopback, or a broadcast it hears too); false when nobody took it.
+bool deliverLocal(uint32_t src,uint16_t sport,uint16_t dport,const uint8_t* p,size_t n,bool all){
+    bool any=false;
+    for(auto& [id,v]:socks)if(v.kind==SOCK_DGRAM&&v.bound&&v.port==dport){deliver(v,src,sport,p,n);any=true;if(!all)break;}
+    return any;
+}
+void closeBridge(VSock& v){if(v.bridge>=0){::shutdown(v.bridge,SHUT_RDWR);::close(v.bridge);v.bridge=-1;}}
+void resetConn(VSock& v,const char* why){
+    if(v.state==SynSent)v.state=TimedOut;else if(v.state==Established)v.state=Reset;else return;
+    ++stats.resets;v.in.clear();closeBridge(v);
+    NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Winsock nfsu2.xyz: tcp %s:%u reset (%s)",ipText(v.rip).c_str(),v.rport,why);
+}
+uint16_t ephemeral(int kind){
+    for(;;){
+        uint32_t r;arc4random_buf(&r,sizeof r);uint16_t p=uint16_t(49152u+r%(65535u-49152u));
+        bool used=false;for(auto& [id,v]:socks)if(v.kind==kind&&v.bound&&v.port==p)used=true;
+        if(!used)return p;
+    }
+}
+// The pump: stream bytes the guest wrote go out as DATA (EOF as FIN), bytes that came in go to the guest.
+void pumpMain(){
+    std::vector<pollfd> polls;std::vector<int> ids;
+    for(;;){
+        polls.assign(1,pollfd{wakeFd,POLLIN,0});ids.assign(1,0);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            uint64_t now=nowUs();
+            for(auto& [id,v]:socks){
+                if(v.kind!=SOCK_STREAM||v.bridge<0)continue;
+                if(v.state==SynSent&&now>v.deadline){++stats.timedOut;resetConn(v,"no answer to the connect");continue;}
+                if(v.state!=SynSent&&v.state!=Established)continue;
+                short events=short((v.finOut||v.state!=Established?0:POLLIN)|(v.in.empty()?0:POLLOUT));
+                if(events){polls.push_back({v.bridge,events,0});ids.push_back(id);}
+            }
+        }
+        ::poll(polls.data(),nfds_t(polls.size()),100);
+        if(polls[0].revents&POLLIN){uint64_t v;(void)!::read(wakeFd,&v,sizeof v);}
+        std::lock_guard<std::mutex> lock(mu);
+        for(size_t i=1;i<polls.size();++i){
+            auto found=socks.find(ids[i]);if(found==socks.end())continue;
+            VSock& v=found->second;short got=polls[i].revents;
+            if(v.bridge!=polls[i].fd||v.state!=Established)continue;
+            if((got&(POLLOUT|POLLERR|POLLHUP))&&!v.in.empty()){
+                ssize_t n=::send(v.bridge,v.in.data(),v.in.size(),MSG_DONTWAIT|MSG_NOSIGNAL);
+                if(n>0)v.in.erase(0,size_t(n));
+                else if(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK)v.in.clear();
+            }
+            if(v.rxFin&&v.in.empty()&&!v.shutOut){::shutdown(v.bridge,SHUT_WR);v.shutOut=true;}
+            if((got&(POLLIN|POLLHUP|POLLERR))&&!v.finOut){
+                uint8_t buffer[maxData];
+                ssize_t n=::recv(v.bridge,buffer,sizeof buffer,MSG_DONTWAIT);
+                if(n>0){
+                    if(send(kindTcp,v.rip,v.port,v.rport,tcpData,v.cid,buffer,size_t(n),2000)){++stats.tcpOut;stats.bytesOut+=uint64_t(n);}
+                    else resetConn(v,"the switch link is down or behind");
+                }else if(n==0||(errno!=EAGAIN&&errno!=EWOULDBLOCK)){
+                    send(kindTcp,v.rip,v.port,v.rport,n==0?tcpFin:tcpRst,v.cid,nullptr,0,2000);v.finOut=true;
+                }
+            }
+        }
+        for(auto it=socks.begin();it!=socks.end();){
+            VSock& v=it->second;
+            if(v.guestClosed&&(v.finOut||v.state!=Established)){closeBridge(v);it=socks.erase(it);}else ++it;
+        }
+    }
+}
+int create(int kind,int& guestFd){
+    int pair[2];
+    if(::socketpair(AF_UNIX,(kind==SOCK_STREAM?SOCK_STREAM:SOCK_DGRAM)|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair))return 0;
+    int size=256*1024;::setsockopt(pair[1],SOL_SOCKET,SO_SNDBUF,&size,sizeof size);::setsockopt(pair[0],SOL_SOCKET,SO_RCVBUF,&size,sizeof size);
+    std::lock_guard<std::mutex> lock(mu);
+    if(wakeFd<0){wakeFd=::eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);pump=std::thread(pumpMain);pump.detach();}
+    int id=nextId++;VSock& v=socks[id];v.kind=kind;v.bridge=pair[1];guestFd=pair[0];
+    return id;
+}
+void closed(int id){
+    std::lock_guard<std::mutex> lock(mu);
+    auto found=socks.find(id);if(found==socks.end())return;
+    VSock& v=found->second;
+    if(v.kind==SOCK_STREAM&&v.state==Established&&v.bridge>=0&&!v.finOut){v.guestClosed=true;wake();return;}  // the pump sends what is left, then FIN
+    closeBridge(v);socks.erase(found);
+}
+bool isDatagram(int id){std::lock_guard<std::mutex> lock(mu);auto f=socks.find(id);return f!=socks.end()&&f->second.kind!=SOCK_STREAM;}
+bool isStream(int id){std::lock_guard<std::mutex> lock(mu);auto f=socks.find(id);return f!=socks.end()&&f->second.kind==SOCK_STREAM;}
+uint32_t bind(int id,uint16_t port){
+    std::lock_guard<std::mutex> lock(mu);
+    auto found=socks.find(id);if(found==socks.end())return net::wsaEnotsock;
+    VSock& v=found->second;
+    if(v.bound)return net::wsaEinval;
+    v.port=port?port:ephemeral(v.kind);v.bound=true;return 0;
+}
+uint16_t localPort(int id){std::lock_guard<std::mutex> lock(mu);auto f=socks.find(id);return f==socks.end()?0:f->second.port;}
+// The guest's view of a connect in progress: 0 connected, a WSA error, or -1 still waiting.
+int64_t connectResult(int id){
+    std::lock_guard<std::mutex> lock(mu);
+    auto f=socks.find(id);if(f==socks.end())return 10038;
+    switch(f->second.state){
+    case SynSent:return -1;case Established:return 0;case Refused:return 10061;case TimedOut:return net::wsaEtimedout;
+    default:return 10054;
+    }
+}
+// connect: TCP sends a SYN (the result comes later: connectResult); UDP just sets the default destination.
+uint32_t connect(int id,uint32_t ip,uint16_t port){
+    std::lock_guard<std::mutex> lock(mu);
+    auto found=socks.find(id);if(found==socks.end())return net::wsaEnotsock;
+    VSock& v=found->second;
+    if(v.kind!=SOCK_STREAM){v.hasPeer=ip!=0;v.peerIp=ip;v.peerPort=port;if(!v.bound){v.port=ephemeral(v.kind);v.bound=true;}return 0;}
+    if(v.state!=Idle)return v.state==SynSent?10037u:10056u;  // WSAEALREADY, WSAEISCONN
+    if(local(ip)){++stats.refused;v.state=Refused;return 10061;}  // nothing listens on this host
+    if(!nfs_xyz_vip()){v.state=TimedOut;return 10051;}  // WSAENETUNREACH: not on the switch
+    if(!v.bound){v.port=ephemeral(SOCK_STREAM);v.bound=true;}
+    arc4random_buf(&v.cid,sizeof v.cid);
+    v.rip=ip;v.rport=port;v.state=SynSent;v.deadline=nowUs()+8000000;
+    if(!send(kindTcp,ip,v.port,port,tcpSyn,v.cid,nullptr,0,200)){v.state=TimedOut;return 10051;}
+    wake();
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock nfsu2.xyz: tcp :%u -> %s:%u",v.port,ipText(ip).c_str(),port);
+    return 0;
+}
+// UDP or ICMP out; ip 0 = the connected peer. The payload's size, or a negative WSA error.
+int64_t sendTo(int id,uint32_t ip,uint16_t port,bool haveAddress,const uint8_t* p,size_t n){
+    std::lock_guard<std::mutex> lock(mu);
+    auto found=socks.find(id);if(found==socks.end())return -int64_t(net::wsaEnotsock);
+    VSock& v=found->second;
+    if(!haveAddress){if(!v.hasPeer)return -10057;ip=v.peerIp;port=v.peerPort;}  // WSAENOTCONN
+    if(n>size_t(maxData))return -int64_t(net::wsaEmsgsize);
+    if(v.kind==3){  // raw ICMP: the guest wrote the ICMP message itself
+        if(n<8)return -int64_t(net::wsaEinval);
+        if(!send(kindIcmp,ip,0,0,0,0,p,n,50))return -10065;  // WSAEHOSTUNREACH
+        return int64_t(n);
+    }
+    if(!v.bound){v.port=ephemeral(SOCK_DGRAM);v.bound=true;}
+    uint32_t vip=nfs_xyz_vip();
+    if(broadcast(ip)){
+        deliverLocal(vip,v.port,port,p,n,true);  // Windows hears its own broadcasts
+        if(vip&&send(kindUdp,0xffffffffu,v.port,port,udpData,0,p,n,20))++stats.udpOut;
+        return int64_t(n);
+    }
+    if(local(ip)){deliverLocal(vip?vip:ip,v.port,port,p,n,false);return int64_t(n);}
+    if(!vip)return -10051;
+    if(send(kindUdp,ip,v.port,port,udpData,0,p,n,20))++stats.udpOut;  // a full queue loses the datagram, as a network would
+    return int64_t(n);
+}
+bool peer(int id,uint32_t& ip,uint16_t& port){
+    std::lock_guard<std::mutex> lock(mu);
+    auto f=socks.find(id);if(f==socks.end())return false;
+    if(f->second.kind==SOCK_STREAM){if(f->second.state!=Established)return false;ip=f->second.rip;port=f->second.rport;return true;}
+    if(!f->second.hasPeer)return false;ip=f->second.peerIp;port=f->second.peerPort;return true;
+}
+// Waits (machine released) until the switch gave us an address; false after timeoutMs.
+bool waitLink(uint32_t timeoutMs){
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeoutMs);
+    WaitScope scope("nfsu2.xyz link",timeoutMs);
+    while(!nfs_xyz_vip()){
+        if(std::chrono::steady_clock::now()>=deadline)return false;
+        checkGuestProgress();
+        net::released([]{std::this_thread::sleep_for(std::chrono::milliseconds(50));return 0;});
+    }
+    return true;
+}
+void report(){
+    std::lock_guard<std::mutex> lock(mu);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock nfsu2.xyz: tcp frames out %llu in %llu, bytes out %llu in %llu, refused %llu, timed out %llu, resets %llu; udp out %llu in %llu, no port %llu; queue full %llu, offline %llu",
+        (unsigned long long)stats.tcpOut,(unsigned long long)stats.tcpIn,(unsigned long long)stats.bytesOut,(unsigned long long)stats.bytesIn,
+        (unsigned long long)stats.refused,(unsigned long long)stats.timedOut,(unsigned long long)stats.resets,(unsigned long long)stats.udpOut,
+        (unsigned long long)stats.udpIn,(unsigned long long)stats.udpNoPort,(unsigned long long)stats.full,(unsigned long long)stats.offline);
+}
+}  // namespace vnet
+
+// A frame from the switch (RoamLink's reader thread).
+extern "C" void nfs_vnet_frame(const uint8_t* f,int len){
+    using namespace vnet;
+    if(len<frameHeader+lanHeader)return;
+    uint8_t kind=f[0];uint32_t src=get32(f+4),dst=get32(f+8),vip=nfs_xyz_vip();
+    uint16_t sport=uint16_t(f[12]<<8|f[13]),dport=uint16_t(f[14]<<8|f[15]);
+    uint8_t op=f[16];uint32_t cid=uint32_t(f[20])|uint32_t(f[21])<<8|uint32_t(f[22])<<16|uint32_t(f[23])<<24;
+    const uint8_t* p=f+frameHeader+lanHeader;size_t n=size_t(len-frameHeader-lanHeader);
+    bool all=broadcast(dst);
+    if(!vip||(!all&&dst!=vip)||src==vip)return;
+    std::lock_guard<std::mutex> lock(mu);
+    if(kind==kindUdp){
+        if(op!=udpData)return;  // "port unreachable": the guest's next datagram finds out the same way
+        ++stats.udpIn;
+        if(!deliverLocal(src,sport,dport,p,n,all))++stats.udpNoPort;
+        return;
+    }
+    if(kind==kindIcmp){
+        if(n<8)return;
+        if(p[0]==8&&!all){  // echo request: answered by this host
+            std::vector<uint8_t> reply(p,p+n);reply[0]=0;reply[2]=reply[3]=0;
+            uint16_t sum=net::checksum(reply.data(),reply.size());reply[2]=uint8_t(sum>>8);reply[3]=uint8_t(sum);
+            send(kindIcmp,src,0,0,0,0,reply.data(),reply.size(),0);
+        }
+        std::vector<uint8_t> packet(20+n);  // raw sockets see the IPv4 header too
+        packet[0]=0x45;packet[2]=uint8_t(packet.size()>>8);packet[3]=uint8_t(packet.size());packet[8]=64;packet[9]=1;
+        put32(&packet[12],src);put32(&packet[16],vip);
+        uint16_t sum=net::checksum(packet.data(),20);packet[10]=uint8_t(sum>>8);packet[11]=uint8_t(sum);
+        std::memcpy(&packet[20],p,n);
+        for(auto& [id,v]:socks)if(v.kind==3)deliver(v,src,0,packet.data(),packet.size());
+        return;
+    }
+    if(kind!=kindTcp||all)return;
+    VSock* conn=nullptr;
+    for(auto& [id,v]:socks)if(v.kind==SOCK_STREAM&&v.rip==src&&v.rport==sport&&v.port==dport&&v.cid==cid&&v.state!=Idle){conn=&v;break;}
+    switch(op){
+    case tcpSyn:
+        if(!conn)send(kindTcp,src,dport,sport,tcpRst,cid,nullptr,0,0);  // nothing listens here
+        break;
+    case tcpSynAck:
+        if(conn&&conn->state==SynSent){conn->state=Established;++stats.tcpIn;wake();
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock nfsu2.xyz: tcp :%u -> %s:%u connected",conn->port,ipText(src).c_str(),sport);}
+        break;
+    case tcpRst:
+        if(conn){
+            if(conn->state==SynSent){conn->state=Refused;++stats.refused;closeBridge(*conn);
+                NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Winsock nfsu2.xyz: tcp %s:%u refused",ipText(src).c_str(),sport);}
+            else resetConn(*conn,"the other side reset it");
+        }
+        break;
+    case tcpData:
+        if(!conn||conn->state!=Established||conn->rxFin)break;
+        ++stats.tcpIn;stats.bytesIn+=n;
+        if(conn->in.empty()&&conn->bridge>=0){
+            ssize_t sent=::send(conn->bridge,p,n,MSG_DONTWAIT|MSG_NOSIGNAL);
+            if(sent>0){p+=sent;n-=size_t(sent);}
+        }
+        if(n){
+            if(conn->in.size()+n>(16u<<20)){resetConn(*conn,"16 MB unread");send(kindTcp,src,dport,sport,tcpRst,cid,nullptr,0,0);break;}
+            conn->in.append(reinterpret_cast<const char*>(p),n);wake();
+        }
+        break;
+    case tcpFin:
+        if(conn&&conn->state==Established){
+            conn->rxFin=true;
+            if(conn->in.empty()&&conn->bridge>=0&&!conn->shutOut){::shutdown(conn->bridge,SHUT_WR);conn->shutOut=true;}
+        }
+        break;
+    }
+}
+// The switch link came up (our address) or went down (0): a stream whose frames were lost meanwhile is no use.
+extern "C" void nfs_vnet_link(uint32_t vip){
+    if(vip)return;
+    std::lock_guard<std::mutex> lock(vnet::mu);
+    for(auto& [id,v]:vnet::socks)if(v.kind==SOCK_STREAM)vnet::resetConn(v,"the nfsu2.xyz link dropped");
+}
+
 // WSAStartup(version, WSADATA*): returns the error directly.
 void wsaStartup(){
     uint32_t requested=arg(0)&0xffff,data=arg(1);
@@ -206,18 +523,40 @@ void wsaStartup(){
     std::strcpy(static_cast<char*>(ptr(data+261,8)),"Running");
     uint16_t maxSockets=1024,maxDatagram=65467;std::memcpy(ptr(data+390,2),&maxSockets,2);std::memcpy(ptr(data+392,2),&maxDatagram,2);
     ++net::startups;
-    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: WSAStartup %04x; EA Nation hosts resolve via %s",requested,onlineServer.c_str());
+    vnet::active=lower(onlineServer)=="nfsu2.xyz";
+    if(vnet::active){
+        nfs_xyz_online_want(1);  // RoamLink opens the switch link
+        // The lobby host "*pcnfs05.ea.com" (SPEED2.EXE 1.2, LobbyConnect 0x588630): the '*' asks DirtySock for SSL on
+        // port 20921, which nfsu2.xyz does not speak; without it the link is plain TCP to its redirector on 20920
+        // (upstream runtime/winsock.c online_patch). Guest data at run time, the file is never touched.
+        static const char secure[16]="*pcnfs05.ea.com",plain[16]="pcnfs05.ea.com";
+        auto* host=static_cast<char*>(ptr(0x7FBDBCu,16));
+        if(!std::memcmp(host,secure,16)){std::memcpy(host,plain,16);NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: lobby host without SSL: plain TCP to pcnfs05.ea.com:20920 (nfsu2.xyz)");}
+        else if(std::memcmp(host,plain,16))NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Winsock: the lobby host at 0x7FBDBC is not \"*pcnfs05.ea.com\": another game version?");
+    }
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: WSAStartup %04x; EA Nation hosts resolve via %s%s",requested,onlineServer.c_str(),vnet::active?" (virtual LAN)":"");
     ret(0,2);
 }
 void wsaCleanup(){
     if(!net::startups){lastError=net::wsaNotinitialised;ret(net::socketError,0);return;}
-    if(!--net::startups){for(auto& entry:net::sockets)::close(entry.second.fd);net::sockets.clear();}
+    if(!--net::startups){
+        for(auto& entry:net::sockets){::close(entry.second.fd);if(entry.second.vnet)vnet::closed(entry.second.vnet);}
+        net::sockets.clear();
+        if(vnet::active){vnet::report();nfs_xyz_online_want(0);}
+    }
     ret(0,0);
 }
 void wsaGetLastError(){ret(lastError,0);}
 void wsaSetLastError(){lastError=arg(0);ret(0,1);}
 void socketCreate(){
     uint32_t family=arg(0),type=arg(1),protocol=arg(2);
+    if(vnet::active&&family==AF_INET&&(type==SOCK_STREAM||type==SOCK_DGRAM||(type==3&&protocol==1))){
+        int fd=-1,id=vnet::create(type==3?3:int(type),fd);
+        if(!id){lastError=net::wsaError(errno);ret(net::invalidSocket,3);return;}
+        uint32_t handle=net::newHandle(fd,false);net::sockets[handle].vnet=id;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: socket %08x %s on nfsu2.xyz from %08x",handle,type==SOCK_STREAM?"TCP":type==SOCK_DGRAM?"UDP":"ICMP",read32(g_esp));
+        ret(handle,3);return;
+    }
     if(family==AF_INET&&type==3&&protocol==1){  // SOCK_RAW + IPPROTO_ICMP: ping
         int fd=::socket(AF_INET,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,IPPROTO_ICMP);
         if(fd<0){
@@ -244,12 +583,17 @@ void socketCreate(){
 void socketClose(){
     auto found=net::sockets.find(arg(0));
     if(found==net::sockets.end()){ret(net::fail(net::wsaEnotsock),1);return;}
-    ::close(found->second.fd);net::sockets.erase(found);ret(0,1);
+    ::close(found->second.fd);if(found->second.vnet)vnet::closed(found->second.vnet);net::sockets.erase(found);ret(0,1);
 }
 void socketBind(){
     auto* socket=net::find(arg(0));if(!socket){ret(net::fail(net::wsaEnotsock),3);return;}
     sockaddr_storage address;socklen_t length=net::guestAddress(arg(1),arg(2),address);
     if(!length){ret(net::fail(net::wsaEfault),3);return;}
+    if(socket->vnet){
+        uint32_t error=vnet::bind(socket->vnet,ntohs(reinterpret_cast<sockaddr_in*>(&address)->sin_port));
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: bind %08x nfsu2.xyz :%u%s",arg(0),vnet::localPort(socket->vnet),error?" fallo":"");
+        ret(error?net::fail(error):0,3);return;
+    }
     // A raw ICMP socket ignores the port; on a ping socket it is the echo id and low ones need privileges.
     if(socket->icmp&&address.ss_family==AF_INET)reinterpret_cast<sockaddr_in*>(&address)->sin_port=0;
     int status=::bind(socket->fd,reinterpret_cast<sockaddr*>(&address),length);int error=errno;
@@ -258,11 +602,16 @@ void socketBind(){
 }
 void socketListen(){
     auto* socket=net::find(arg(0));if(!socket){ret(net::fail(net::wsaEnotsock),2);return;}
+    if(socket->vnet){  // nothing reaches a listener on nfsu2.xyz (its SYNs are refused): the online mode needs none
+        NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Winsock: listen %08x on nfsu2.xyz (port %u) from %08x: incoming connections are refused",arg(0),vnet::localPort(socket->vnet),read32(g_esp));
+        ret(0,2);return;
+    }
     ret(::listen(socket->fd,int(arg(1)))?net::failErrno():0,2);
 }
 void socketAccept(){
     uint32_t handle=arg(0),address=arg(1),lengthPointer=arg(2);
     auto* socket=net::find(handle);if(!socket){lastError=net::wsaEnotsock;ret(net::invalidSocket,3);return;}
+    if(socket->vnet){lastError=socket->guestNonBlocking?net::wsaEwouldblock:10045u;ret(net::invalidSocket,3);return;}
     sockaddr_storage peer{};socklen_t length=sizeof peer;
     int fd=int(net::blocking(*socket,POLLIN,0,[&](int listener){length=sizeof peer;return ssize_t(::accept4(listener,reinterpret_cast<sockaddr*>(&peer),&length,SOCK_NONBLOCK|SOCK_CLOEXEC));}));
     if(fd<0){lastError=net::wsaError(errno);ret(net::invalidSocket,3);return;}
@@ -277,6 +626,21 @@ void socketConnect(){
     if(!length){ret(net::fail(net::wsaEfault),3);return;}
     auto* in=reinterpret_cast<sockaddr_in*>(&address);char text[INET_ADDRSTRLEN]{};inet_ntop(AF_INET,&in->sin_addr,text,sizeof text);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: connect %08x to %s:%u",handle,text,ntohs(in->sin_port));
+    if(socket->vnet){
+        int id=socket->vnet;bool stream=vnet::isStream(id),nonBlocking=socket->guestNonBlocking;
+        uint32_t error=vnet::connect(id,ntohl(in->sin_addr.s_addr),ntohs(in->sin_port));
+        if(error||!stream){ret(error?net::fail(error):0,3);return;}
+        if(nonBlocking){socket->connecting=true;ret(net::fail(net::wsaEwouldblock),3);return;}
+        int64_t result;
+        {
+            WaitScope scope("nfsu2.xyz connect",handle);
+            while((result=vnet::connectResult(id))<0){
+                checkGuestProgress();
+                net::released([]{std::this_thread::sleep_for(std::chrono::milliseconds(10));return 0;});
+            }
+        }
+        ret(result?net::fail(uint32_t(result)):0,3);return;
+    }
     if(::connect(socket->fd,reinterpret_cast<sockaddr*>(&address),length)==0){ret(0,3);return;}
     if(errno!=EINPROGRESS){ret(net::failErrno(),3);return;}
     if(socket->guestNonBlocking){socket->connecting=true;ret(net::fail(net::wsaEwouldblock),3);return;}
@@ -296,6 +660,10 @@ void socketSend(){
     auto* socket=net::find(arg(0));if(!socket){ret(net::fail(net::wsaEnotsock),4);return;}
     uint32_t buffer=arg(1),length=arg(2),flags=arg(3);
     const void* data=length?ptr(buffer,length):nullptr;
+    if(socket->vnet&&vnet::isDatagram(socket->vnet)){
+        int64_t sent=vnet::sendTo(socket->vnet,0,0,false,static_cast<const uint8_t*>(data),length);
+        ret(sent<0?net::fail(uint32_t(-sent)):uint32_t(sent),4);return;
+    }
     net::noteIcmpSend(*socket,data,length);
     ssize_t sent=net::blocking(*socket,POLLOUT,socket->sendTimeout,[&](int fd){return ::send(fd,data,length,int(flags&7)|MSG_NOSIGNAL);});
     if(length)net::noteStream(arg(0),"send",data,sent);
@@ -307,6 +675,15 @@ void socketSendTo(){
     sockaddr_storage address;socklen_t addressLength=0;
     if(arg(4)){addressLength=net::guestAddress(arg(4),arg(5),address);if(!addressLength){ret(net::fail(net::wsaEfault),6);return;}}
     const void* data=length?ptr(buffer,length):nullptr;
+    if(socket->vnet){
+        if(!vnet::isDatagram(socket->vnet)){addressLength=0;}  // a stream ignores the address, as on Windows
+        else{
+            auto* to=reinterpret_cast<sockaddr_in*>(&address);
+            int64_t sent=vnet::sendTo(socket->vnet,addressLength?ntohl(to->sin_addr.s_addr):0,addressLength?ntohs(to->sin_port):0,addressLength!=0,static_cast<const uint8_t*>(data),length);
+            if(sent>=0&&addressLength){net::notePeer(*socket,"envia a",net::describe(address),sent);net::count(arg(0),*socket,net::describe(address),true,sent);}
+            ret(sent<0?net::fail(uint32_t(-sent)):uint32_t(sent),6);return;
+        }
+    }
     net::noteIcmpSend(*socket,data,length);
     ssize_t sent=net::blocking(*socket,POLLOUT,socket->sendTimeout,[&](int fd){
         return ::sendto(fd,data,length,int(flags&7)|MSG_NOSIGNAL,addressLength?reinterpret_cast<sockaddr*>(&address):nullptr,addressLength);});
@@ -323,7 +700,7 @@ void socketRecvFrom();
 void socketRecv(){
     auto* socket=net::find(arg(0));if(!socket){ret(net::fail(net::wsaEnotsock),4);return;}
     uint32_t buffer=arg(1),length=arg(2),flags=arg(3);
-    if(socket->icmp){  // recv == recvfrom without the source address
+    if(socket->icmp||(socket->vnet&&vnet::isDatagram(socket->vnet))){  // recv == recvfrom without the source address
         uint32_t returnAddress=read32(g_esp),handle=arg(0);
         g_esp-=8;write32(g_esp,returnAddress);write32(g_esp+4,handle);write32(g_esp+8,buffer);write32(g_esp+12,length);write32(g_esp+16,flags);
         write32(g_esp+20,0);write32(g_esp+24,0);socketRecvFrom();return;
@@ -338,6 +715,20 @@ void socketRecvFrom(){
     uint32_t buffer=arg(1),length=arg(2),flags=arg(3),address=arg(4),lengthPointer=arg(5);
     void* data=length?ptr(buffer,length):nullptr;
     sockaddr_storage peer{};socklen_t peerLength=sizeof peer;
+    if(socket->vnet){  // a datagram in the bridge: [ip 4][port 2][payload]
+        std::vector<uint8_t> datagram(size_t(length)+vnet::dgramHeader);
+        ssize_t received=net::blocking(*socket,POLLIN,socket->recvTimeout,[&](int fd){return ::recv(fd,datagram.data(),datagram.size(),int(flags&2)|MSG_TRUNC);});
+        if(received<0){ret(net::failErrno(),6);return;}
+        if(received<vnet::dgramHeader){ret(net::fail(10054),6);return;}
+        sockaddr_in from{};from.sin_family=AF_INET;from.sin_addr.s_addr=htonl(vnet::get32(datagram.data()));from.sin_port=htons(uint16_t(datagram[4]<<8|datagram[5]));
+        size_t size=size_t(received)-vnet::dgramHeader;
+        if(length)std::memcpy(data,datagram.data()+vnet::dgramHeader,std::min<size_t>(length,size));
+        sockaddr_storage stored{};std::memcpy(&stored,&from,sizeof from);
+        if(auto* current=net::find(arg(0))){net::notePeer(*current,"recibe de",net::describe(stored),ssize_t(size));net::count(arg(0),*current,net::describe(stored),false,ssize_t(size));}
+        if(!net::storeAddress(address,lengthPointer,stored,16)){ret(net::fail(net::wsaEfault),6);return;}
+        if(size>length){ret(net::fail(net::wsaEmsgsize),6);return;}
+        ret(uint32_t(size),6);return;
+    }
     if(socket->icmp){
         std::vector<uint8_t> message(65536);
         ssize_t received=net::blocking(*socket,POLLIN,socket->recvTimeout,[&](int fd){
@@ -365,6 +756,13 @@ void socketRecvFrom(){
 void socketName(bool peer){
     auto* socket=net::find(arg(0));if(!socket){ret(net::fail(net::wsaEnotsock),3);return;}
     sockaddr_storage address{};socklen_t length=sizeof address;
+    if(socket->vnet){
+        sockaddr_in in{};in.sin_family=AF_INET;uint32_t ip=0;uint16_t port=0;
+        if(peer){if(!vnet::peer(socket->vnet,ip,port)){ret(net::fail(10057),3);return;}}
+        else{ip=nfs_xyz_vip();port=vnet::localPort(socket->vnet);}
+        in.sin_addr.s_addr=htonl(ip);in.sin_port=htons(port);std::memcpy(&address,&in,sizeof in);
+        ret(net::storeAddress(arg(1),arg(2),address,16)?0:net::fail(net::wsaEfault),3);return;
+    }
     int status=peer ? ::getpeername(socket->fd,reinterpret_cast<sockaddr*>(&address),&length) : ::getsockname(socket->fd,reinterpret_cast<sockaddr*>(&address),&length);
     if(status){ret(net::failErrno(),3);return;}
     ret(net::storeAddress(arg(1),arg(2),address,std::min<socklen_t>(length,16))?0:net::fail(net::wsaEfault),3);
@@ -377,7 +775,7 @@ void socketIoctl(){
     if(!value){ret(net::fail(net::wsaEfault),3);return;}
     switch(command){
     case 0x8004667eu:socket->guestNonBlocking=read32(value)!=0;ret(0,3);return;  // FIONBIO
-    case 0x4004667fu:{int pending=0;if(::ioctl(socket->fd,FIONREAD,&pending)){ret(net::failErrno(),3);return;}write32(value,uint32_t(pending));ret(0,3);return;}  // FIONREAD
+    case 0x4004667fu:{int pending=0;if(::ioctl(socket->fd,FIONREAD,&pending)){ret(net::failErrno(),3);return;}if(socket->vnet&&pending>0&&vnet::isDatagram(socket->vnet))pending=std::max(0,pending-vnet::dgramHeader);write32(value,uint32_t(pending));ret(0,3);return;}  // FIONREAD
     default:throw GuestStop("ioctlsocket comando pendiente: "+hex(command)+" desde "+hex(g_cur_func));
     }
 }
@@ -406,7 +804,8 @@ void socketOption(){
         }
         default:throw GuestStop("setsockopt SOL_SOCKET opcion pendiente: "+hex(name)+" desde "+hex(g_cur_func));
         }
-    }else if(level==IPPROTO_TCP&&name==1)result=set(IPPROTO_TCP,TCP_NODELAY,integer());
+    }else if(socket->vnet&&(level==IPPROTO_TCP||level==IPPROTO_IP))result=0;  // nothing to tune on the switch
+    else if(level==IPPROTO_TCP&&name==1)result=set(IPPROTO_TCP,TCP_NODELAY,integer());
     else if(level==IPPROTO_IP&&name==4)result=set(IPPROTO_IP,IP_TTL,integer());
     else throw GuestStop("setsockopt nivel "+hex(level)+" opcion "+hex(name)+" pendiente desde "+hex(g_cur_func));
     ret(result,5);
@@ -419,7 +818,9 @@ void socketGetOption(){
     int option=0;socklen_t size=sizeof option;int status=0;
     if(level==0xffffu){
         switch(name){
-        case 0x1007:status=::getsockopt(socket->fd,SOL_SOCKET,SO_ERROR,&option,&size);if(!status)option=option?int(net::wsaError(option)):0;break;
+        case 0x1007:
+            if(socket->vnet&&vnet::isStream(socket->vnet)){int64_t r=vnet::connectResult(socket->vnet);option=r>0?int(r):0;break;}
+            status=::getsockopt(socket->fd,SOL_SOCKET,SO_ERROR,&option,&size);if(!status)option=option?int(net::wsaError(option)):0;break;
         case 0x1008:status=::getsockopt(socket->fd,SOL_SOCKET,SO_TYPE,&option,&size);break;  // SOCK_STREAM/DGRAM match
         case 0x1001:status=::getsockopt(socket->fd,SOL_SOCKET,SO_SNDBUF,&option,&size);break;
         case 0x1002:status=::getsockopt(socket->fd,SOL_SOCKET,SO_RCVBUF,&option,&size);break;
@@ -429,7 +830,7 @@ void socketGetOption(){
         case 0x1006:option=int(socket->recvTimeout);break;
         default:throw GuestStop("getsockopt SOL_SOCKET opcion pendiente: "+hex(name)+" desde "+hex(g_cur_func));
         }
-    }else if(level==IPPROTO_TCP&&name==1)status=::getsockopt(socket->fd,IPPROTO_TCP,TCP_NODELAY,&option,&size);
+    }else if(level==IPPROTO_TCP&&name==1){if(socket->vnet)option=1;else status=::getsockopt(socket->fd,IPPROTO_TCP,TCP_NODELAY,&option,&size);}
     else throw GuestStop("getsockopt nivel "+hex(level)+" opcion "+hex(name)+" pendiente desde "+hex(g_cur_func));
     if(status){ret(net::failErrno(),5);return;}
     write32(value,uint32_t(option));write32(lengthPointer,4);ret(0,5);
@@ -442,14 +843,17 @@ void socketSelect(){
     uint32_t sets[3]={arg(1),arg(2),arg(3)},timeoutPointer=arg(4);
     static constexpr short wanted[3]={POLLIN,POLLOUT,POLLPRI};
     struct Entry{uint32_t handle;int fd;unsigned set;};
-    std::vector<Entry> entries;std::vector<pollfd> polls;
+    std::vector<Entry> entries;std::vector<pollfd> polls;std::vector<int> vnetConnects;
     for(unsigned set=0;set<3;++set){
         if(!sets[set])continue;
         uint32_t count=read32(sets[set]);if(count>64){ret(net::fail(net::wsaEinval),5);return;}
         for(uint32_t i=0;i<count;++i){
             uint32_t handle=read32(sets[set]+4+i*4);auto* socket=net::find(handle);
             if(!socket){ret(net::fail(net::wsaEnotsock),5);return;}
-            entries.push_back({handle,socket->fd,set});polls.push_back({socket->fd,wanted[set],0});
+            // a connect on nfsu2.xyz in progress: the socketpair is writable at once, so its answer is asked of vnet instead
+            bool pending=set&&socket->connecting&&socket->vnet;
+            if(pending)vnetConnects.push_back(socket->vnet);
+            entries.push_back({handle,socket->fd,set});polls.push_back({socket->fd,short(pending?0:wanted[set]),0});
         }
     }
     if(entries.empty()){ret(net::fail(net::wsaEinval),5);return;}
@@ -458,11 +862,13 @@ void socketSelect(){
     int ready=::poll(polls.data(),nfds_t(polls.size()),0);
     auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
     WaitScope scope("select",uint32_t(timeout));
-    while(ready==0){
+    auto connectAnswered=[&]{for(int id:vnetConnects)if(vnet::connectResult(id)>=0)return true;return false;};
+    while(ready==0&&!connectAnswered()){
         auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
         if(!forever&&left<=0)break;
         checkGuestProgress();
-        int slice=forever?50:int(std::min<long long>(left,50));
+        int most=vnetConnects.empty()?50:10;
+        int slice=forever?most:int(std::min<long long>(left,most));
         ready=net::released([&]{return ::poll(polls.data(),nfds_t(polls.size()),slice);});
         if(ready<0&&errno==EINTR)ready=0;
     }
@@ -472,6 +878,11 @@ void socketSelect(){
         auto& entry=entries[i];short events=polls[i].revents;auto* socket=net::find(entry.handle);
         bool hit=false;
         if(entry.set==0)hit=events&(POLLIN|POLLHUP|POLLERR);
+        else if(socket&&socket->connecting&&socket->vnet){
+            int64_t r=vnet::connectResult(socket->vnet);
+            hit=r>=0&&(entry.set==1?r==0:r!=0);
+            if(r>=0)socket->connecting=false;
+        }
         else if(socket&&socket->connecting&&(events&(POLLOUT|POLLERR|POLLHUP))){
             // A pending non-blocking connect is writable on success, "except" on failure.
             int error=0;socklen_t size=sizeof error;::getsockopt(entry.fd,SOL_SOCKET,SO_ERROR,&error,&size);
@@ -495,7 +906,15 @@ void socketSelect(){
 void hostByName(){
     std::string requested=guestString(arg(0)),name=lower(requested);
     std::vector<in_addr> addresses;
-    if(net::localName(name))addresses=net::interfaceAddresses(name=="localhost");
+    if(vnet::active&&(name=="ea.com"||net::endsWith(name,".ea.com")||name==net::localHostName)){
+        if(!vnet::waitLink(15000)){
+            NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Winsock: %s: no link to nfsu2.xyz",requested.c_str());
+            lastError=11002;ret(0,1);return;  // WSATRY_AGAIN
+        }
+        in_addr value{};value.s_addr=htonl(name==net::localHostName?nfs_xyz_vip():vnet::onlineHost);addresses.push_back(value);
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Winsock: gethostbyname %s -> %s (nfsu2.xyz)",requested.c_str(),vnet::ipText(ntohl(value.s_addr)).c_str());
+    }
+    else if(net::localName(name))addresses=net::interfaceAddresses(name=="localhost");
     else{
         std::string lookup=name;
         if(name=="ea.com"||net::endsWith(name,".ea.com"))lookup=onlineServer;
@@ -537,6 +956,21 @@ void wsaIoctl(){
     auto* socket=net::find(arg(0));if(!socket){ret(net::fail(net::wsaEnotsock),9);return;}
     uint32_t code=arg(1),output=arg(4),capacity=arg(5),returned=arg(6);
     if(arg(7)||arg(8))throw GuestStop("WSAIoctl solapado pendiente desde "+hex(g_cur_func));
+    if(socket->vnet&&(code==0xc8000014u||code==0x4004747fu)){  // our address on the switch
+        uint32_t vip=nfs_xyz_vip(),mask=nfs_xyz_mask()?nfs_xyz_mask():0xffff0000u;
+        sockaddr_in in{};in.sin_family=AF_INET;in.sin_addr.s_addr=htonl(vip);
+        uint32_t bytes=code==0xc8000014u?16:76;
+        if(returned)write32(returned,bytes);
+        if(!output||capacity<bytes){ret(net::fail(net::wsaEfault),9);return;}
+        std::memset(ptr(output,bytes),0,bytes);
+        if(code==0xc8000014u)std::memcpy(ptr(output,16),&in,16);
+        else{
+            uint32_t flags=1|2|16;std::memcpy(ptr(output,4),&flags,4);std::memcpy(ptr(output+4,16),&in,16);
+            in.sin_addr.s_addr=htonl((vip&mask)|~mask);std::memcpy(ptr(output+28,16),&in,16);
+            in.sin_addr.s_addr=htonl(mask);std::memcpy(ptr(output+52,16),&in,16);
+        }
+        ret(0,9);return;
+    }
     if(code==0xc8000014u){
         // SIO_ROUTING_INTERFACE_QUERY: the local address the host routes toward the given destination.
         sockaddr_storage target;socklen_t length=net::guestAddress(arg(2),arg(3),target);

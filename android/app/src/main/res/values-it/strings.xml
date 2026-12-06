@@ -108,4 +108,17 @@
     <string name="pad_speaker">Altoparlante del controller</string>
     <string name="pad_speaker_volume">Volume altoparlante</string>
     <string name="pad_speaker_on">Attivo</string>
+    <string name="roam_title">Giro libero con altri</string>
+    <string name="roam_off">Disattivato</string>
+    <string name="roam_state">Connessione</string>
+    <string name="roam_nobody">Nessuno vicino</string>
+    <string name="roam_players">Giocatori vicini: %d</string>
+    <string name="roam_waiting">Parte quando guidi in città</string>
+    <string name="roam_queued">Server pieno: %1$d in coda su %2$d</string>
+    <string name="roam_removed">Il server ha rimosso questo giocatore</string>
+    <string name="roam_renamed">Il server ha ritirato questo nome</string>
+    <string name="roam_cars">Auto degli altri giocatori</string>
+    <string name="roam_session">Giocatori nella sessione</string>
+    <string name="roam_cars_ghost">Fantasmi</string>
+    <string name="roam_cars_solid">Solide</string>
 </resources>

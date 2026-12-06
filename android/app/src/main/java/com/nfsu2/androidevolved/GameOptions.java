@@ -69,12 +69,13 @@ final class GameOptions {
         prefs(context).edit().putString(key, value).apply();
     }
 
-    static final String ONLINE_SERVER = "online_server", DEFAULT_ONLINE_SERVER = "eahub.eu";
+    static final String ONLINE_SERVER = "online_server", DEFAULT_ONLINE_SERVER = "nfsu2.xyz";
 
     /** EA Nation replacement server: the game's *.ea.com hosts resolve to this name or IPv4 address. */
     static String onlineServer(Context context) {
         String value = prefs(context).getString(ONLINE_SERVER, DEFAULT_ONLINE_SERVER);
-        return validServer(value) ? value : DEFAULT_ONLINE_SERVER;
+        // eahub.eu was the default before nfsu2.xyz (its online and free roam lobbies stood empty, 2026-12-06)
+        return validServer(value) && !value.equalsIgnoreCase("eahub.eu") ? value : DEFAULT_ONLINE_SERVER;
     }
 
     static boolean validServer(String value) {

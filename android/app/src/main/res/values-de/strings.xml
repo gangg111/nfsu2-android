@@ -108,4 +108,17 @@
     <string name="pad_speaker">Controller-Lautsprecher</string>
     <string name="pad_speaker_volume">Lautsprecherlautstärke</string>
     <string name="pad_speaker_on">An</string>
+    <string name="roam_title">Freie Fahrt mit anderen</string>
+    <string name="roam_off">Aus</string>
+    <string name="roam_state">Verbindung</string>
+    <string name="roam_nobody">Niemand in der Nähe</string>
+    <string name="roam_players">Spieler in der Nähe: %d</string>
+    <string name="roam_waiting">Startet, wenn du in der Stadt fährst</string>
+    <string name="roam_queued">Server voll: Platz %1$d von %2$d</string>
+    <string name="roam_removed">Der Server hat diesen Spieler entfernt</string>
+    <string name="roam_renamed">Der Server hat diesen Namen entzogen</string>
+    <string name="roam_cars">Autos anderer Spieler</string>
+    <string name="roam_session">Spieler in der Sitzung</string>
+    <string name="roam_cars_ghost">Geister</string>
+    <string name="roam_cars_solid">Fest</string>
 </resources>

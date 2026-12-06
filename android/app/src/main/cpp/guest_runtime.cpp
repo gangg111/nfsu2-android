@@ -1105,6 +1105,47 @@ extern "C" int nfs_movie_skip_take(void){
     return 1;
 }
 
+// Free-roam multiplayer (roam/: the upstream nfsu2-web mod's game layer, built as its Windows companion is). It runs in
+// the frame hook at 0x581475 (GameLoop's empty debug call between World::DoTimestep and the camera, audio and render)
+// on the game thread, and calls the game's lifted functions with ecx/edx and stack arguments in any calling
+// convention: the guest registers, flags and x87 stack come back as they were, so a callee that pops its arguments,
+// one that leaves them and one that returns a float in st(0) all leave the game's state as the hook found it.
+extern "C" int nfs_guest_readable(uint32_t va,uint32_t len){return memory&&va>=0x10000u&&memory->readable(va,len);}
+extern "C" uint32_t nfs_guest_call_any(uint32_t va,uint32_t ecx,uint32_t edx,int count,const uint32_t* args){
+    State saved; saved.save();
+    try{
+        recomp_func_t fn=recomp_lookup_manual(va);if(!fn)fn=recomp_lookup(va);
+        if(!fn)throw GuestStop("No guest function at "+hex(va));
+        g_esp=(g_esp-64u)&~15u;   // below anything the hooked function keeps under its stack pointer
+        for(int i=count;i-->0;){g_esp-=4;write32(g_esp,args[i]);}
+        g_esp-=4;write32(g_esp,RECOMP_RETADDR);
+        g_ecx=ecx;g_edx=edx;
+        fn();
+        uint32_t result=g_eax;saved.load();return result;
+    }catch(...){saved.load();throw;}
+}
+struct CPU;
+extern "C" void roam_game_frame(CPU*);
+extern "C" int nfs_roam_wanted(void);
+extern "C" void nfs_roam_count_frame(void);
+extern "C" void nfs_roam_fault_unlock(void);
+extern "C" void roam_plat_stop(uint8_t reason);
+// A fault in the mod's frame step (its code, or a game function it called) switches free roam off for this run and
+// the game goes on, as the Windows companion's fault guard does. Nothing runs while the overlay says Off.
+extern "C" void nfs_roam_frame(void){
+    static bool dead=false,busy=false;
+    if(dead||busy||!nfs_roam_wanted())return;
+    busy=true;nfs_roam_count_frame();
+    try{roam_game_frame(nullptr);}
+    catch(const std::exception& e){
+        if(guestQuit)throw;
+        dead=true;nfs_roam_fault_unlock();
+        NFS_RUNTIME_LOG(ANDROID_LOG_ERROR,"NFSU2","Free roam multiplayer OFF until the game restarts: %s",e.what());
+        roam_plat_stop(1);
+    }
+    busy=false;
+}
+
 // The eahub.eu community server answers an "acct" (create account) request for a
 // name that is already taken by dropping the connection instead of with "dupl",
 // so the game showed "lost connection to the EA Server". For a minute after that

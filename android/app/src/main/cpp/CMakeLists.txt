@@ -109,7 +109,14 @@ target_compile_options(nfsu2_diagnostics PRIVATE -O2 -Wall -Wextra -Werror -Wno-
 # MW port), used by d3dx_bridge.inc in place of the translated static D3DX.
 set(DXVK_NATIVE_INCLUDE_DIR "${DXVK_SOURCE}/include/native")
 include("${CMAKE_CURRENT_SOURCE_DIR}/d3dx_native/d3dx_native.cmake")
-add_library(nfsu2_android SHARED main.cpp guest_runtime.cpp dualsense_haptics.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/src/runtime/overrides.c" "${NFS_ROOT}/src/runtime/widescreen.c" $<TARGET_OBJECTS:nfs_guest>)
+# Free-roam multiplayer: the upstream nfsu2-web mod (MIT, roam/UPSTREAM.txt) built as its Windows companion is
+# (ROAM_HOST_WIN, roam/roam_host_win.h is the port's). Its own flags: upstream code is not held to -Werror, the
+# protocol's floats must match the other builds bit for bit (-ffp-contract=off), and a fault in a game function it
+# calls reaches guest_runtime.cpp's guard through its frames (-fexceptions).
+add_library(nfs_roam OBJECT roam/roam_core.c roam/roam_game.c roam/roam_android.c)
+target_compile_definitions(nfs_roam PRIVATE ROAM_HOST_WIN)
+target_compile_options(nfs_roam PRIVATE -O2 -w -std=gnu11 -fexceptions -ffp-contract=off -fno-strict-aliasing)
+add_library(nfsu2_android SHARED main.cpp guest_runtime.cpp dualsense_haptics.cpp d3d9_bridge.cpp vulkan_driver.cpp "${NFS_ROOT}/src/runtime/overrides.c" "${NFS_ROOT}/src/runtime/widescreen.c" $<TARGET_OBJECTS:nfs_guest> $<TARGET_OBJECTS:nfs_roam>)
 target_include_directories(nfsu2_android SYSTEM PRIVATE "${DXVK_SOURCE}/include/native"
   "${DXVK_SOURCE}/include/native/windows" "${DXVK_SOURCE}/include/native/directx")
 target_include_directories(nfsu2_android PRIVATE "${PCRECOMP}/runtime/recomp32" "${PCRECOMP}/runtime/win32hle" "${NFS_ROOT}/src/runtime")

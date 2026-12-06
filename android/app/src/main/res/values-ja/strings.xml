@@ -108,4 +108,17 @@
     <string name="pad_speaker">コントローラーのスピーカー</string>
     <string name="pad_speaker_volume">スピーカー音量</string>
     <string name="pad_speaker_on">オン</string>
+    <string name="roam_title">他のプレイヤーとフリーローム</string>
+    <string name="roam_off">オフ</string>
+    <string name="roam_state">接続</string>
+    <string name="roam_nobody">近くに誰もいません</string>
+    <string name="roam_players">近くのプレイヤー: %d</string>
+    <string name="roam_waiting">街を走ると始まります</string>
+    <string name="roam_queued">サーバー満員: %2$d人中 %1$d番目</string>
+    <string name="roam_removed">サーバーがこのプレイヤーを削除しました</string>
+    <string name="roam_renamed">サーバーがこの名前を取り消しました</string>
+    <string name="roam_cars">他のプレイヤーの車</string>
+    <string name="roam_session">セッションのプレイヤー</string>
+    <string name="roam_cars_ghost">ゴースト</string>
+    <string name="roam_cars_solid">実体</string>
 </resources>

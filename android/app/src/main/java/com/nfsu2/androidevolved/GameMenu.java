@@ -33,6 +33,7 @@ final class GameMenu extends View {
         Runnable left, right, activate;  // choice rows cycle with left/right; action rows activate
         Supplier<Float> amount;          // 0..1: a slider row with the green bar
         Consumer<Float> setAmount;
+        float step;                      // a slider's step for the pad and the arrows (0: 5% and 10%)
         Supplier<Boolean> visible;       // null: always shown
         Supplier<Boolean> enabled;       // null: always; a disabled row is drawn greyed out and does nothing
         Item(String label) { this.label = label; }
@@ -192,7 +193,11 @@ final class GameMenu extends View {
             int color = !enabled ? (selected ? DISABLED_SELECTED : DISABLED) : selected ? LIME : ROW_TEXT;
             label(canvas, item.label, 130, r.centerY(), 46, color, false, Paint.Align.LEFT, item.value == null && item.amount == null ? 1280 : 640);
             RectF value = valueArea(r);
-            if (item.amount != null) volumeBar(canvas, new RectF(value.left + 10, r.top, value.right - 10, r.bottom), item.amount.get());
+            if (item.amount != null) {
+                RectF bar = barArea(item, r);
+                volumeBar(canvas, new RectF(bar.left + 10, r.top, bar.right - 10, r.bottom), item.amount.get());
+                if (item.value != null) label(canvas, item.value.get(), value.left + 60, r.centerY(), 46, color, false, Paint.Align.CENTER, 120);
+            }
             else if (item.value != null) label(canvas, item.value.get(), value.centerX(), r.centerY(), 46, color, false, Paint.Align.CENTER, value.width());
             if (selected && enabled && (item.choice() || item.amount != null)) { arrow(canvas, leftArrow(r), -1); arrow(canvas, rightArrow(r), 1); }
         }
@@ -309,8 +314,8 @@ final class GameMenu extends View {
             boolean enabled = item.enabled == null || item.enabled.get();
             if (key == PAD_UP) { if (row > 0) row--; }
             else if (key == PAD_DOWN) { if (row < list.size() - 1) row++; else if (screen.buttons.length > 0) padButton = 0; }
-            else if (enabled && key == PAD_LEFT) { if (item.amount != null) item.setAmount.accept(item.amount.get() - .05f); else if (item.left != null) item.left.run(); }
-            else if (enabled && key == PAD_RIGHT) { if (item.amount != null) item.setAmount.accept(item.amount.get() + .05f); else if (item.right != null) item.right.run(); }
+            else if (enabled && key == PAD_LEFT) { if (item.amount != null) item.setAmount.accept(item.amount.get() - (item.step > 0 ? item.step : .05f)); else if (item.left != null) item.left.run(); }
+            else if (enabled && key == PAD_RIGHT) { if (item.amount != null) item.setAmount.accept(item.amount.get() + (item.step > 0 ? item.step : .05f)); else if (item.right != null) item.right.run(); }
             else if (enabled && key == PAD_ACCEPT) { if (item.activate != null) item.activate.run(); else if (item.right != null) item.right.run(); }
             // Keep the selected row inside the panel.
             if (screen != null && padButton < 0) {
@@ -374,8 +379,8 @@ final class GameMenu extends View {
     }
     private void tapRow(Item item, RectF r, float x) {
         if (item.amount != null) {
-            if (leftArrow(r).contains(x, r.centerY())) item.setAmount.accept(item.amount.get() - .1f);
-            else if (rightArrow(r).contains(x, r.centerY())) item.setAmount.accept(item.amount.get() + .1f);
+            if (leftArrow(r).contains(x, r.centerY())) item.setAmount.accept(item.amount.get() - (item.step > 0 ? item.step : .1f));
+            else if (rightArrow(r).contains(x, r.centerY())) item.setAmount.accept(item.amount.get() + (item.step > 0 ? item.step : .1f));
         } else if (item.choice()) {
             // Like the builder and the game: the left arrow goes back, anything else forward.
             if (leftArrow(r).contains(x, r.centerY()) && item.left != null) item.left.run();
@@ -384,8 +389,13 @@ final class GameMenu extends View {
         } else if (item.activate != null) item.activate.run();
         invalidate();
     }
+    /** A slider's bar: the whole value area, or its right part when the row shows its number too. */
+    private RectF barArea(Item item, RectF r) {
+        RectF value = valueArea(r);
+        return item.value == null ? value : new RectF(value.left + 120, value.top, value.right, value.bottom);
+    }
     private void slide(Item item, RectF r, float x) {
-        RectF bar = valueArea(r);
+        RectF bar = barArea(item, r);
         item.setAmount.accept((x - bar.left - 20) / (bar.width() - 40));
         invalidate();
     }

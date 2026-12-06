@@ -108,4 +108,17 @@
     <string name="pad_speaker">控制器喇叭</string>
     <string name="pad_speaker_volume">喇叭音量</string>
     <string name="pad_speaker_on">開</string>
+    <string name="roam_title">與其他玩家自由駕駛</string>
+    <string name="roam_off">關閉</string>
+    <string name="roam_state">連線</string>
+    <string name="roam_nobody">附近沒有人</string>
+    <string name="roam_players">附近玩家：%d</string>
+    <string name="roam_waiting">在城市中駕駛時開始</string>
+    <string name="roam_queued">伺服器已滿：%2$d 人中第 %1$d 位</string>
+    <string name="roam_removed">伺服器已移除此玩家</string>
+    <string name="roam_renamed">伺服器已收回此名稱</string>
+    <string name="roam_cars">其他玩家的車</string>
+    <string name="roam_session">工作階段玩家</string>
+    <string name="roam_cars_ghost">幽靈</string>
+    <string name="roam_cars_solid">實體</string>
 </resources>

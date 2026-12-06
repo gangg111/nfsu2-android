@@ -108,4 +108,17 @@
     <string name="pad_speaker">ลำโพงคอนโทรลเลอร์</string>
     <string name="pad_speaker_volume">ระดับเสียงลำโพง</string>
     <string name="pad_speaker_on">เปิด</string>
+    <string name="roam_title">ขับอิสระกับผู้อื่น</string>
+    <string name="roam_off">ปิด</string>
+    <string name="roam_state">การเชื่อมต่อ</string>
+    <string name="roam_nobody">ไม่มีใครอยู่ใกล้</string>
+    <string name="roam_players">ผู้เล่นใกล้เคียง: %d</string>
+    <string name="roam_waiting">เริ่มเมื่อคุณขับในเมือง</string>
+    <string name="roam_queued">เซิร์ฟเวอร์เต็ม: ลำดับ %1$d จาก %2$d</string>
+    <string name="roam_removed">เซิร์ฟเวอร์ลบผู้เล่นนี้แล้ว</string>
+    <string name="roam_renamed">เซิร์ฟเวอร์เรียกคืนชื่อนี้แล้ว</string>
+    <string name="roam_cars">รถของผู้เล่นอื่น</string>
+    <string name="roam_session">ผู้เล่นในเซสชัน</string>
+    <string name="roam_cars_ghost">ผี</string>
+    <string name="roam_cars_solid">ของแข็ง</string>
 </resources>

@@ -1,0 +1,14 @@
+9e0230212776f6c9a4d0db30c1963e9730138553 Mon Nov 9 11:00:05 2026 +0100
+th0mk/nfsu2-web runtime/ (MIT), copied unchanged
+
+Android port changes, the only ones (the Windows companion build of this revision no longer compiled):
+- roam_game.c fe_copy: without g_gmem, return 0 under ROAM_HOST_WIN (the host has no CPU struct for c->esp).
+- roam_game.c tags_update_for: g_flp/g_fls only #if FLAGS (they are defined only then).
+- SPLIT_PLAYERS_INDEX (upstream splitscreen_mem.h, native value 0x008900AC) is defined in roam_host_win.h.
+- roam_host_win.h is the port's own (upstream's is win/roam_asi/roam_host_win.h).
+- roam_game.c g_cp_n_get: 0 under ROAM_HOST_WIN (defined only in the web build's block, used outside it).
+- roam_game.c car loads (#ifdef ROAM_HOST_WIN, before a new car's load): at most one every NFSU2_ROAM_LOAD_GAP_MS
+  (default 1500 ms, 0: as upstream); a load costs the game thread 20 to 45 ms on a phone.
+- roam_game.c session (#ifdef ROAM_HOST_WIN block before the near list, ss_*): the player's session of
+  NFSU2_ROAM_SESSION players (default 8, 2 to 64 from the overlay's slider, 0: every one, as upstream) drawn at
+  random from the hub's world map; the maps show those only, and the near list asks for RC_NEAR_MAX when it is on.

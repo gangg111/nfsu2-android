@@ -108,4 +108,17 @@
     <string name="pad_speaker">Pad speaker</string>
     <string name="pad_speaker_volume">Speaker volume</string>
     <string name="pad_speaker_on">On</string>
+    <string name="roam_title">Free roam with others</string>
+    <string name="roam_off">Off</string>
+    <string name="roam_state">Connection</string>
+    <string name="roam_nobody">Nobody nearby</string>
+    <string name="roam_players">Players nearby: %d</string>
+    <string name="roam_waiting">Starts when you drive in the city</string>
+    <string name="roam_queued">Server full: %1$d in line of %2$d</string>
+    <string name="roam_removed">The server removed this player</string>
+    <string name="roam_renamed">The server took this name</string>
+    <string name="roam_cars">Other players\' cars</string>
+    <string name="roam_session">Players in the session</string>
+    <string name="roam_cars_ghost">Ghosts</string>
+    <string name="roam_cars_solid">Solid</string>
 </resources>

@@ -108,4 +108,17 @@
     <string name="pad_speaker">Handkontrollens högtalare</string>
     <string name="pad_speaker_volume">Högtalarvolym</string>
     <string name="pad_speaker_on">På</string>
+    <string name="roam_title">Fri körning med andra</string>
+    <string name="roam_off">Av</string>
+    <string name="roam_state">Anslutning</string>
+    <string name="roam_nobody">Ingen i närheten</string>
+    <string name="roam_players">Spelare i närheten: %d</string>
+    <string name="roam_waiting">Startar när du kör i staden</string>
+    <string name="roam_queued">Servern är full: %1$d i kö av %2$d</string>
+    <string name="roam_removed">Servern tog bort den här spelaren</string>
+    <string name="roam_renamed">Servern tog bort det här namnet</string>
+    <string name="roam_cars">Andra spelares bilar</string>
+    <string name="roam_session">Spelare i sessionen</string>
+    <string name="roam_cars_ghost">Spöken</string>
+    <string name="roam_cars_solid">Fasta</string>
 </resources>

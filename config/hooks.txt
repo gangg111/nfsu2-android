@@ -48,3 +48,4 @@
 0x004977CF  free-roam dialog closed (0x83632C = 0), for the touch overlay
 0x00497735  free-roam SMS mailbox closed without clearing 0x83632C, for the touch overlay
 0x0056612A  movie update: al = the playing movie finished (0x531DF0); a skip request from a press makes it 1
+0x00581475  GameLoop: call 0x4022C0 (empty debug call after World::DoTimestep): free-roam multiplayer frame step (roam/)

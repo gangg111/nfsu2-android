@@ -270,6 +270,7 @@ void nfs_note_acct_request(void);
 uint32_t nfs_acct_lost_text(void);
 void nfs_world_dialog(int state);
 int nfs_movie_skip_take(void);
+void nfs_roam_frame(void);
 #endif
 
 void recomp_hook(uint32_t va) {
@@ -292,13 +293,16 @@ void recomp_hook(uint32_t va) {
     /* 0x56612A: the movie update just asked the player whether the movie ended (al). A press
      * while it plays answers yes: the game then closes the movie and tells its screen it ended. */
     if (va == 0x0056612Au) { if (nfs_movie_skip_take()) g_eax = (g_eax & ~0xFFu) | 1u; return; }
+    /* 0x581475: GameLoop calls the empty 0x4022C0 between World::DoTimestep and the camera, audio and render: the
+     * free-roam mod's frame step (guest_runtime.cpp nfs_roam_frame), where its Windows companion hooks too. */
+    if (va == 0x00581475u) { nfs_roam_frame(); return; }
     if (va == 0x004976CBu) { nfs_world_dialog(1); return; }
     if (va == 0x00497705u) { nfs_world_dialog(2); return; }
     if (va == 0x004977CFu) { nfs_world_dialog(0); return; }
     if (va == 0x00497735u) { nfs_world_dialog(-2); return; }
 #else
     if (va == 0x0058712Bu || va == 0x004FFA89u || va == 0x004976CBu || va == 0x00497705u ||
-        va == 0x004977CFu || va == 0x00497735u || va == 0x0056612Au) return;
+        va == 0x004977CFu || va == 0x00497735u || va == 0x0056612Au || va == 0x00581475u) return;
 #endif
     int site = 0;
     while (site < SITE_COUNT && k_sites[site] != va) ++site;

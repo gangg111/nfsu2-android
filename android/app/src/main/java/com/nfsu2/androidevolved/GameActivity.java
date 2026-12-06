@@ -551,6 +551,27 @@ public final class GameActivity extends NativeActivity {
         corner.value=()->getString(cornerNames[telemetryCorner()]);
         corner.left=()->setTelemetryCorner((telemetryCorner()+3)%4);
         corner.right=()->setTelemetryCorner((telemetryCorner()+1)%4);
+        // Free-roam multiplayer (cpp/roam): Off is the original game; a relay takes effect at once.
+        String[] relayNames={getString(R.string.roam_off),"nfsu2.xyz"};
+        GameMenu.Item roam=screen.add(getString(R.string.roam_title));
+        roam.value=()->relayNames[RoamLink.relay()];
+        roam.left=()->{RoamLink.setRelay(RoamLink.relay()==RoamLink.OFF?RoamLink.XYZ:RoamLink.OFF,true);menu.refresh();};
+        roam.right=roam.left;
+        GameMenu.Item roamState=screen.add(getString(R.string.roam_state));
+        roamState.visible=()->RoamLink.relay()!=RoamLink.OFF;
+        roamState.value=()->RoamLink.status(this);
+        GameMenu.Item roamCars=screen.add(getString(R.string.roam_cars));
+        roamCars.visible=()->RoamLink.relay()!=RoamLink.OFF;
+        roamCars.value=()->getString(RoamLink.solid()?R.string.roam_cars_solid:R.string.roam_cars_ghost);
+        roamCars.left=roamCars.right=()->{RoamLink.setSolid(!RoamLink.solid());menu.refresh();};
+        // the session's size: even numbers 2 to 64, one step per pad press
+        GameMenu.Item roamPlayers=screen.add(getString(R.string.roam_session));
+        roamPlayers.visible=()->RoamLink.relay()!=RoamLink.OFF;
+        int playerSteps=(RoamLink.PLAYERS_MAX-RoamLink.PLAYERS_MIN)/2;
+        roamPlayers.value=()->Integer.toString(RoamLink.players());
+        roamPlayers.amount=()->(RoamLink.players()-RoamLink.PLAYERS_MIN)/(2f*playerSteps);
+        roamPlayers.setAmount=v->RoamLink.setPlayers(RoamLink.PLAYERS_MIN+2*Math.round(Math.max(0,Math.min(1,v))*playerSteps));
+        roamPlayers.step=1f/playerSteps;
         screen.add(getString(R.string.option_save_layout)).activate=this::promptLayoutName;
         screen.add(getString(R.string.option_load_layout)).activate=this::showLayouts;
         // Leaving the game from here (the system gesture is the only other way); the activity's end kills its process.
@@ -800,6 +821,7 @@ public final class GameActivity extends NativeActivity {
         nativeWidescreen(launch.getBooleanExtra("widescreen", GameOptions.get(this, GameOptions.WIDESCREEN).equals("on")));
         String server = launch.getStringExtra("onlineServer");
         nativeOnlineServer(GameOptions.validServer(server) ? server : GameOptions.onlineServer(this));
+        RoamLink.start(this);
         nativeMinimapTop(launch.getBooleanExtra("minimapTop", GameOptions.get(this, GameOptions.MINIMAP).equals("top")));
         nativeBackBuffers(launch.getIntExtra("backBuffers", Integer.parseInt(GameOptions.get(this, GameOptions.LATENCY))));
         nativeCpuTextures(launch.getBooleanExtra("cpuTextures", GameOptions.get(this, GameOptions.TEXTURES).equals("cpu")));

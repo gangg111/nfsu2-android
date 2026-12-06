@@ -108,4 +108,17 @@
     <string name="pad_speaker">Controllerhøjttaler</string>
     <string name="pad_speaker_volume">Højttalerlydstyrke</string>
     <string name="pad_speaker_on">Til</string>
+    <string name="roam_title">Fri kørsel med andre</string>
+    <string name="roam_off">Fra</string>
+    <string name="roam_state">Forbindelse</string>
+    <string name="roam_nobody">Ingen i nærheden</string>
+    <string name="roam_players">Spillere i nærheden: %d</string>
+    <string name="roam_waiting">Starter, når du kører i byen</string>
+    <string name="roam_queued">Serveren er fuld: %1$d i kø af %2$d</string>
+    <string name="roam_removed">Serveren fjernede denne spiller</string>
+    <string name="roam_renamed">Serveren fjernede dette navn</string>
+    <string name="roam_cars">Andre spilleres biler</string>
+    <string name="roam_session">Spillere i sessionen</string>
+    <string name="roam_cars_ghost">Spøgelser</string>
+    <string name="roam_cars_solid">Faste</string>
 </resources>
