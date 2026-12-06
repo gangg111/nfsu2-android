@@ -16,6 +16,7 @@
 #endif
 #include <array>
 #include <unordered_map>
+#include <cstring>
 #include <unordered_set>
 #include <vector>
 #include <map>
@@ -513,6 +514,107 @@ void report(unsigned frames){
     workNs=maxWorkNs=0;
 }
 }
+#ifdef NFS_DIAGNOSTICS
+// Repeated D3D9 state calls (diagnostic builds). One shadow of the device state, fed by the game's own
+// calls (d3dDispatch, guest handles turned into native objects) and by the state calls the native
+// effects make in BeginPass/CommitChanges (d3dx_native, SET_D3D_STATE): a call that sets every value it
+// touches to what the shadow already holds is a repeat, i.e. what a filter in front of the device could
+// drop. Reset and state blocks clear the shadow. Effects run on the guest thread, like d3dDispatch.
+extern "C" uintptr_t nfs_d3d9_native_of(uint32_t address);
+extern "C" int nfs_shadow_stats(unsigned long long* repeats,unsigned long long* stored);
+namespace d3d_repeats {
+// Off unless the flag file state_repeats exists (Download/NFSU2): the hashing would skew the bridge timings.
+bool on(){static const bool enabled=access("/sdcard/Download/NFSU2/state_repeats",F_OK)==0;return enabled;}
+uint64_t calls[2][256],repeats[2][256];   // [0] the game, [1] the effects; by device method
+std::unordered_map<uint64_t,uint64_t> shadow;
+uint64_t hashBytes(const void* data,size_t size){uint64_t h=1469598103934665603ull;auto p=static_cast<const uint8_t*>(data);
+    for(size_t i=0;i<size;++i){h^=p[i];h*=1099511628211ull;}return h;}
+// One value of the call: stays a repeat only while every value matches the shadow.
+void note(unsigned group,uint64_t key,uint64_t value,bool& repeat){
+    auto [it,fresh]=shadow.try_emplace((uint64_t(group)<<48)^key,value);
+    if(fresh){repeat=false;return;}
+    if(it->second!=value){repeat=false;it->second=value;}
+}
+void count(int source,unsigned method,bool repeat){++calls[source][method];if(repeat)++repeats[source][method];}
+void single(int source,unsigned method,unsigned group,uint64_t key,uint64_t value){if(!on())return;bool r=true;note(group,key,value,r);count(source,method,r);}
+// Shader constants: registers of 16 bytes (F, I) or 4 (B).
+void constants(int source,unsigned method,uint32_t start,const void* data,uint32_t registers,uint32_t size){if(!on())return;
+    if(!data||!registers||registers>4096)return;bool r=true;auto bytes=static_cast<const uint8_t*>(data);
+    for(uint32_t i=0;i<registers;++i)note(method,start+i,hashBytes(bytes+i*size,size),r);
+    count(source,method,r);
+}
+void observe(uint32_t token,const uint32_t* a){if(!on())return;
+    if(token-0x7e000000u>=0x10000u)return;
+    unsigned kind=(token-0x7e000000u)/0x1000u,method=((token-0x7e000000u)/16u)&255u;
+    if(kind==11){shadow.clear();return;}                              // a state block Apply or Capture
+    if(kind!=2)return;
+    auto native=[](uint32_t handle){return uint64_t(nfs_d3d9_native_of(handle));};
+    switch(method){
+    case 16:shadow.clear();return;                                    // Reset
+    case 57:single(0,method,method,a[1],a[2]);break;                  // SetRenderState
+    case 65:single(0,method,method,a[1],native(a[2]));break;          // SetTexture
+    case 67:case 69:single(0,method,method,(uint64_t(a[1])<<32)|a[2],a[3]);break;   // texture stage / sampler state
+    case 87:single(0,method,87,0,native(a[1]));break;                // the input layout: declaration...
+    case 89:single(0,method,87,0,(uint64_t(1)<<63)|a[1]);break;      // ...or FVF
+    case 92:case 107:case 104:case 39:single(0,method,method,0,native(a[1]));break;   // shaders, indices, depth surface
+    case 37:single(0,method,method,a[1],native(a[2]));break;          // SetRenderTarget
+    case 100:single(0,method,method,a[1],native(a[2])^(uint64_t(a[3])<<40)^(uint64_t(a[4])<<52));break;   // SetStreamSource
+    case 53:single(0,method,method,a[1],a[2]);break;                  // LightEnable
+    case 44:if(a[2])single(0,method,method,a[1],hashBytes(ptr(a[2],64),64));break;     // SetTransform
+    case 47:if(a[1])single(0,method,method,0,hashBytes(ptr(a[1],24),24));break;        // SetViewport
+    case 49:if(a[1])single(0,method,method,0,hashBytes(ptr(a[1],68),68));break;        // SetMaterial
+    case 51:if(a[2])single(0,method,method,a[1],hashBytes(ptr(a[2],104),104));break;   // SetLight
+    case 94:case 96:case 109:case 111:if(a[2]&&a[3]<=4096)constants(0,method,a[1],ptr(a[2],uint64_t(a[3])*16),a[3],16);break;
+    case 98:case 113:if(a[2]&&a[3]<=4096)constants(0,method,a[1],ptr(a[2],uint64_t(a[3])*4),a[3],4);break;
+    default:++calls[0][method];}
+}
+const char* name(unsigned m){switch(m){case 57:return "RenderState";case 65:return "Texture";case 67:return "TextureStageState";
+    case 69:return "SamplerState";case 87:return "VertexDeclaration";case 89:return "FVF";case 92:return "VertexShader";
+    case 107:return "PixelShader";case 104:return "Indices";case 39:return "DepthStencil";case 37:return "RenderTarget";
+    case 100:return "StreamSource";case 44:return "Transform";case 47:return "Viewport";case 49:return "Material";
+    case 51:return "Light";case 53:return "LightEnable";case 79:return "NPatchMode";
+    case 94:return "VSConstantF";case 96:return "VSConstantI";case 98:return "VSConstantB";
+    case 109:return "PSConstantF";case 111:return "PSConstantI";case 113:return "PSConstantB";
+    case 81:return "DrawPrimitive";case 82:return "DrawIndexedPrimitive";case 83:return "DrawPrimitiveUP";case 84:return "DrawIndexedPrimitiveUP";
+    default:return "other";}}
+void report(unsigned frames){if(!on())return;
+    uint64_t all[2]={},rep[2]={};
+    for(int s=0;s<2;++s)for(unsigned m=0;m<256;++m){all[s]+=calls[s][m];rep[s]+=repeats[s][m];}
+    if(!all[0]&&!all[1])return;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","D3D9 repeats: game %.0f device calls/frame, %.0f repeats (%.1f%%); effects %.0f state calls/frame, %.0f repeats (%.1f%%); %zu state keys",
+        double(all[0])/frames,double(rep[0])/frames,all[0]?100.0*rep[0]/all[0]:0.0,double(all[1])/frames,double(rep[1])/frames,all[1]?100.0*rep[1]/all[1]:0.0,shadow.size());
+    std::vector<unsigned> order;   // source*256+method, by repeats
+    for(unsigned i=0;i<512;++i)if(calls[i/256][i%256])order.push_back(i);
+    std::sort(order.begin(),order.end(),[](unsigned x,unsigned y){return repeats[x/256][x%256]!=repeats[y/256][y%256]?
+        repeats[x/256][x%256]>repeats[y/256][y%256]:calls[x/256][x%256]>calls[y/256][y%256];});
+    for(size_t rank=0;rank<order.size()&&rank<14;++rank){unsigned s=order[rank]/256,m=order[rank]%256;
+        NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","D3D9 repeats %s %u %s: %.0f calls/frame, %.0f repeats (%.1f%%)",
+            s?"effects":"game",m,name(m),double(calls[s][m])/frames,double(repeats[s][m])/frames,100.0*repeats[s][m]/calls[s][m]);}
+    for(int s=0;s<2;++s){std::fill(std::begin(calls[s]),std::end(calls[s]),0);std::fill(std::begin(repeats[s]),std::end(repeats[s]),0);}
+}
+}
+// The native effects' state calls (d3dx9_private.h, SET_D3D_STATE): one function per device method.
+extern "C" {
+void nfs_d3dx_note_SetRenderState(unsigned long state,unsigned long value){d3d_repeats::single(1,57,57,state,value);}
+void nfs_d3dx_note_SetFVF(unsigned long fvf){d3d_repeats::single(1,89,87,0,(uint64_t(1)<<63)|fvf);}
+void nfs_d3dx_note_SetTexture(unsigned long unit,const void* texture){d3d_repeats::single(1,65,65,unit,uint64_t(uintptr_t(texture)));}
+void nfs_d3dx_note_SetTextureStageState(unsigned long stage,unsigned long type,unsigned long value){d3d_repeats::single(1,67,67,(uint64_t(stage)<<32)|type,value);}
+void nfs_d3dx_note_SetSamplerState(unsigned long sampler,unsigned long type,unsigned long value){d3d_repeats::single(1,69,69,(uint64_t(sampler)<<32)|type,value);}
+void nfs_d3dx_note_SetVertexShader(const void* shader){d3d_repeats::single(1,92,92,0,uint64_t(uintptr_t(shader)));}
+void nfs_d3dx_note_SetPixelShader(const void* shader){d3d_repeats::single(1,107,107,0,uint64_t(uintptr_t(shader)));}
+void nfs_d3dx_note_SetTransform(unsigned long state,const void* matrix){if(matrix)d3d_repeats::single(1,44,44,state,d3d_repeats::hashBytes(matrix,64));}
+void nfs_d3dx_note_LightEnable(unsigned long index,int enable){d3d_repeats::single(1,53,53,index,uint32_t(enable));}
+void nfs_d3dx_note_SetLight(unsigned long index,const void* light){if(light)d3d_repeats::single(1,51,51,index,d3d_repeats::hashBytes(light,104));}
+void nfs_d3dx_note_SetMaterial(const void* material){if(material)d3d_repeats::single(1,49,49,0,d3d_repeats::hashBytes(material,68));}
+void nfs_d3dx_note_SetNPatchMode(float segments){uint32_t bits;std::memcpy(&bits,&segments,4);d3d_repeats::single(1,79,79,0,bits);}
+void nfs_d3dx_note_SetVertexShaderConstantF(unsigned start,const void* data,unsigned count){d3d_repeats::constants(1,94,start,data,count,16);}
+void nfs_d3dx_note_SetVertexShaderConstantI(unsigned start,const void* data,unsigned count){d3d_repeats::constants(1,96,start,data,count,16);}
+void nfs_d3dx_note_SetVertexShaderConstantB(unsigned start,const void* data,unsigned count){d3d_repeats::constants(1,98,start,data,count,4);}
+void nfs_d3dx_note_SetPixelShaderConstantF(unsigned start,const void* data,unsigned count){d3d_repeats::constants(1,109,start,data,count,16);}
+void nfs_d3dx_note_SetPixelShaderConstantI(unsigned start,const void* data,unsigned count){d3d_repeats::constants(1,111,start,data,count,16);}
+void nfs_d3dx_note_SetPixelShaderConstantB(unsigned start,const void* data,unsigned count){d3d_repeats::constants(1,113,start,data,count,4);}
+}
+#endif
 void d3dDispatch(){
     // The arguments are read in place on the guest stack (one bounds check)
     // instead of copying 128 bytes for each of the ~40k calls of a race frame.
@@ -528,6 +630,9 @@ void d3dDispatch(){
     if(guest_trace::on()){if(token==0x7e002110u)traceName="Present";
         else if(token-0x7d801000u<0x1000u){uint32_t slot=(token-0x7d801000u)/16;
             traceName=slot==66?"fx BeginPass":slot==67?"fx CommitChanges":slot==65?"fx Begin":slot==68?"fx EndPass":slot==69?"fx End":"fx other";}}
+#ifdef NFS_DIAGNOSTICS
+    d3d_repeats::observe(token,args);   // before the call: the arguments are the game's, on its stack
+#endif
     try{if(traceName)ATrace_beginSection(traceName);
         try{result=dispatchGuestD3D9(token,args,&count);}catch(...){if(traceName)ATrace_endSection();throw;}
         if(traceName)ATrace_endSection();}catch(...){
@@ -608,6 +713,12 @@ void d3dDispatch(){
             host_divergence::report();
 #endif
             if(profiling)bridge_profile::report(frames);
+#ifdef NFS_DIAGNOSTICS
+            d3d_repeats::report(frames);
+            {unsigned long long repeats=0,stored=0;int filtering=nfs_shadow_stats(&repeats,&stored);
+             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","State filter %s: %.0f redundant calls/frame %s, %.0f values set/frame",
+                 filtering?"on":"off",double(repeats)/frames,filtering?"skipped":"passed on",double(stored)/frames);}
+#endif
             auto now=std::chrono::steady_clock::now();double seconds=std::chrono::duration<double>(now-since).count();
             NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest D3D9 presentation %.1f FPS over %.2f seconds; bridge ~%.2f ms/frame (present %.2f), %.0f calls/frame",
                 frames/seconds,seconds,double(bridgeTime.count())/1e6/frames,double(presentTime.count())/1e6/frames,double(bridgeCalls)/frames);

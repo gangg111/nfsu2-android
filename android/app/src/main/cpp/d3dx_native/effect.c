@@ -4104,8 +4104,10 @@ static HRESULT WINAPI d3dx_effect_Begin(ID3DXEffect *iface, UINT *passes, DWORD 
                 effect->manager = NULL;
                 if (FAILED(hr = IDirect3DDevice9_BeginStateBlock(effect->device)))
                     ERR("BeginStateBlock failed, hr %#lx.\n", hr);
+                nfs_shadow_recording(1);   /* the pass states only get recorded: nothing to skip or store */
                 for (i = 0; i < technique->pass_count; i++)
                     d3dx9_apply_pass_states(effect, &technique->passes[i], TRUE);
+                nfs_shadow_recording(0);
                 if (FAILED(hr = IDirect3DDevice9_EndStateBlock(effect->device, &technique->saved_state)))
                     ERR("EndStateBlock failed, hr %#lx.\n", hr);
                 effect->manager = manager;
@@ -4221,6 +4223,7 @@ static HRESULT WINAPI d3dx_effect_End(ID3DXEffect *iface)
         {
             if (FAILED(hr = IDirect3DStateBlock9_Apply(technique->saved_state)))
                 ERR("State block apply failed, hr %#lx.\n", hr);
+            nfs_shadow_invalidate();   /* the device state changed behind the redundant-state filter */
         }
         else
             ERR("No saved state.\n");

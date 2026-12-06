@@ -248,7 +248,7 @@ uint32_t d3d9TestTexture(uint32_t guestDevice,unsigned seed){
 void d3d9TestBaseline(uint32_t guestDevice,bool capture){
     auto device=nativeObject<IDirect3DDevice9>(guestDevice);
     if(capture){if(fxBaseline)fxBaseline->Release();fxBaseline=nullptr;device->CreateStateBlock(D3DSBT_ALL,&fxBaseline);}
-    else if(fxBaseline)fxBaseline->Apply();
+    else if(fxBaseline){fxBaseline->Apply();nfs_shadow_invalidate();}
 }
 const std::string& d3d9TestLabel(size_t index){static const std::string none="?";return index<fxSnapshotLabels.size()?fxSnapshotLabels[index]:none;}
 std::vector<uint32_t> d3d9TestSnapshot(uint32_t guestDevice){

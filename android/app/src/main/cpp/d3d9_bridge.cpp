@@ -16,6 +16,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdlib>
+#include <unistd.h>
 
 extern "C" IDirect3D9* Direct3DCreate9(UINT sdk);
 extern "C" void dxvkAndroidSetWindow(ANativeWindow* window);
@@ -190,6 +191,74 @@ void noteVertexDeclaration(const D3DVERTEXELEMENT9* elements){
 // crash (null dereference, Mali reports); until a Reset succeeds the device reads as
 // lost and needing a reset, which the game handles as on Windows.
 bool deviceResetPending=false;
+// Redundant state filter. The native effects (d3dx_native) set every state of a pass in each BeginPass and
+// CommitChanges: test 88 counted ~27k such calls per race frame, ~94% of them setting the value the device
+// already held. A shadow of the render, sampler and texture stage states, the textures and the shaders,
+// fed by the game's calls (dispatchGuestD3D9) and the effects' (SET_D3D_STATE), lets both skip a call that
+// would change nothing. Whatever changes device state behind it (Reset, a state block Apply, a new device,
+// a failed call) invalidates the whole shadow, and while a state block records nothing is skipped or
+// stored. Shader constants stay out: the constant tables set them straight on the device. Render states
+// DXVK reads as commands (POINTSIZE and ADAPTIVETESS_X..W hacks) always pass. Guest thread only.
+// The flag file no_state_filter (Download/NFSU2 or /sdcard/nfsu2) keeps the shadow but skips nothing.
+namespace state_shadow {
+bool enabled(){static const bool on=access("/sdcard/Download/NFSU2/no_state_filter",F_OK)!=0&&access("/sdcard/nfsu2/no_state_filter",F_OK)!=0;return on;}
+uint32_t generation=1;bool recording=false;
+struct Value{uint64_t value;uint32_t gen;};
+Value renderState[256],samplerState[21][14],stageState[8][33],texture[21],vertexShader,pixelShader;
+uint64_t repeats=0,stored=0;
+int samplerIndex(unsigned long s){return s<16?int(s):s>=256&&s<=260?int(s-240):-1;}
+// true: the device already holds the value, the call can be skipped; otherwise the value is stored as set.
+bool same(Value& slot,uint64_t value){
+    if(recording)return false;
+    if(slot.gen==generation&&slot.value==value){++repeats;return enabled();}
+    slot={value,generation};++stored;return false;
+}
+}
+extern "C" {
+void nfs_shadow_invalidate(void){++state_shadow::generation;}
+void nfs_shadow_recording(int on){state_shadow::recording=on!=0;}
+// Calls found redundant (skipped unless the filter is off) and values stored since the last read; filter on or off.
+int nfs_shadow_stats(unsigned long long* repeats,unsigned long long* stored){
+    *repeats=state_shadow::repeats;*stored=state_shadow::stored;state_shadow::repeats=state_shadow::stored=0;return state_shadow::enabled();}
+int nfs_shadow_render_state(unsigned long state,unsigned long value){
+    if(state>=256||state==154||(state>=180&&state<=183))return 0;
+    return state_shadow::same(state_shadow::renderState[state],uint32_t(value));}
+int nfs_shadow_sampler_state(unsigned long sampler,unsigned long type,unsigned long value){
+    int s=state_shadow::samplerIndex(sampler);if(s<0||type<1||type>13)return 0;
+    return state_shadow::same(state_shadow::samplerState[s][type],uint32_t(value));}
+int nfs_shadow_stage_state(unsigned long stage,unsigned long type,unsigned long value){
+    if(stage>=8||type<1||type>32)return 0;
+    return state_shadow::same(state_shadow::stageState[stage][type],uint32_t(value));}
+int nfs_shadow_texture(unsigned long stage,const void* texture){
+    int s=state_shadow::samplerIndex(stage);if(s<0)return 0;
+    return state_shadow::same(state_shadow::texture[s],uint64_t(uintptr_t(texture)));}
+int nfs_shadow_vertex_shader(const void* shader){return state_shadow::same(state_shadow::vertexShader,uint64_t(uintptr_t(shader)));}
+int nfs_shadow_pixel_shader(const void* shader){return state_shadow::same(state_shadow::pixelShader,uint64_t(uintptr_t(shader)));}
+}
+// The game's own calls of the shadowed methods and of those that change state behind the shadow; true when
+// handled here (result in status), false to run the generated case.
+bool shadowGameCall(IDirect3DDevice9* device,uint32_t method,const uint32_t* args,uint32_t* argumentCount,HRESULT& status){
+    int skip;
+    switch(method){
+    case 16:nfs_shadow_invalidate();return false;                    // Reset
+    case 60:nfs_shadow_recording(1);return false;                    // BeginStateBlock
+    case 61:nfs_shadow_recording(0);return false;                    // EndStateBlock
+    case 57:*argumentCount=3;skip=nfs_shadow_render_state(args[1],args[2]);
+        status=skip?D3D_OK:device->SetRenderState(static_cast<D3DRENDERSTATETYPE>(args[1]),static_cast<DWORD>(args[2]));break;
+    case 65:{*argumentCount=3;auto texture=nativeObject<IDirect3DBaseTexture9>(args[2]);skip=nfs_shadow_texture(args[1],texture);
+        status=skip?D3D_OK:device->SetTexture(static_cast<DWORD>(args[1]),texture);break;}
+    case 67:*argumentCount=4;skip=nfs_shadow_stage_state(args[1],args[2],args[3]);
+        status=skip?D3D_OK:device->SetTextureStageState(static_cast<DWORD>(args[1]),static_cast<D3DTEXTURESTAGESTATETYPE>(args[2]),static_cast<DWORD>(args[3]));break;
+    case 69:*argumentCount=4;skip=nfs_shadow_sampler_state(args[1],args[2],args[3]);
+        status=skip?D3D_OK:device->SetSamplerState(static_cast<DWORD>(args[1]),static_cast<D3DSAMPLERSTATETYPE>(args[2]),static_cast<DWORD>(args[3]));break;
+    case 92:{*argumentCount=2;auto shader=nativeObject<IDirect3DVertexShader9>(args[1]);skip=nfs_shadow_vertex_shader(shader);
+        status=skip?D3D_OK:device->SetVertexShader(shader);break;}
+    case 107:{*argumentCount=2;auto shader=nativeObject<IDirect3DPixelShader9>(args[1]);skip=nfs_shadow_pixel_shader(shader);
+        status=skip?D3D_OK:device->SetPixelShader(shader);break;}
+    default:return false;}
+    if(FAILED(status))nfs_shadow_invalidate();
+    return true;
+}
 #include "d3dx_bridge.inc"
 uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
     if(token-fxMethodBase<0x10000u)return dispatchGuestD3DX(token,args,argumentCount);
@@ -240,7 +309,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         *argumentCount=3;IUnknown* result=nullptr;HRESULT status=object->QueryInterface(*static_cast<const GUID*>(pointer(args[1])),reinterpret_cast<void**>(&result));
         if(SUCCEEDED(status))write(args[2],wrap(result,entry->kind));else write(args[2],0);return status;
     }
-    if(kind==1){
+    if(kind==1){nfs_shadow_invalidate();   // CreateDevice and the like: a new device starts from defaults
         auto d3d=static_cast<IDirect3D9*>(object);
         switch(method){
         case 3:*argumentCount=2;return D3DERR_NOTAVAILABLE;
@@ -282,7 +351,9 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         }
         }
     }
-    if(kind==2){auto device=static_cast<IDirect3DDevice9*>(object);switch(method){
+    if(kind==2){auto device=static_cast<IDirect3DDevice9*>(object);
+        {HRESULT status;if(shadowGameCall(device,method,args,argumentCount,status))return status;}
+        switch(method){
         case 9:{*argumentCount=2;D3DDEVICE_CREATION_PARAMETERS p{};HRESULT status=device->GetCreationParameters(&p);if(SUCCEEDED(status)){write(args[1],p.AdapterOrdinal);write(args[1]+4,p.DeviceType);write(args[1]+8,0xf0000301);write(args[1]+12,p.BehaviorFlags);}return status;}
         case 13:{*argumentCount=3;auto p=presentation(args[1]);IDirect3DSwapChain9* result=nullptr;HRESULT status=device->CreateAdditionalSwapChain(&p,&result);write(args[2],SUCCEEDED(status)?wrap(result,Kind::SwapChain):0);return status;}
         case 16:{*argumentCount=2;auto p=presentation(args[1]);HRESULT status=D3DERR_DEVICELOST;
@@ -328,6 +399,15 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
     if(kind==6||kind==7){
         if(method==11){*argumentCount=5;return kind==6?lockBuffer<IDirect3DVertexBuffer9,D3DVERTEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]):lockBuffer<IDirect3DIndexBuffer9,D3DINDEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]);}
         if(method==12){*argumentCount=1;copyLockBack(args[0],0);HRESULT status=kind==6?static_cast<IDirect3DVertexBuffer9*>(object)->Unlock():static_cast<IDirect3DIndexBuffer9*>(object)->Unlock();releaseLock(args[0],0);return status;}}
+    if(kind==11&&method==5)nfs_shadow_invalidate();   // a state block Apply: the device state changes behind the shadow
 #include "d3d9_resource_methods.inc"
     throw std::runtime_error("D3D9 guest method pending: kind="+std::to_string(kind)+" slot="+std::to_string(method));
 }
+#ifdef NFS_DIAGNOSTICS
+// The native object behind a guest handle (the redundant-state counter in guest_runtime.cpp compares the
+// game's calls with the native effects' ones); an unknown handle stays itself.
+extern "C" uintptr_t nfs_d3d9_native_of(uint32_t address){
+    if(!address)return 0;auto found=objects.find(address);
+    return found==objects.end()?address:reinterpret_cast<uintptr_t>(found->second.native);
+}
+#endif
