@@ -269,6 +269,7 @@ static void log_acct_request(void) {
 void nfs_note_acct_request(void);
 uint32_t nfs_acct_lost_text(void);
 void nfs_world_dialog(int state);
+int nfs_movie_skip_take(void);
 #endif
 
 void recomp_hook(uint32_t va) {
@@ -288,13 +289,16 @@ void recomp_hook(uint32_t va) {
     }
     /* SMS dialogs over free roam (0x4976B0 opens, 0x4977C0 and 0x497730 close): the touch
      * overlay and the gamepad answer them like menus while the driving key map stays. */
+    /* 0x56612A: the movie update just asked the player whether the movie ended (al). A press
+     * while it plays answers yes: the game then closes the movie and tells its screen it ended. */
+    if (va == 0x0056612Au) { if (nfs_movie_skip_take()) g_eax = (g_eax & ~0xFFu) | 1u; return; }
     if (va == 0x004976CBu) { nfs_world_dialog(1); return; }
     if (va == 0x00497705u) { nfs_world_dialog(2); return; }
     if (va == 0x004977CFu) { nfs_world_dialog(0); return; }
     if (va == 0x00497735u) { nfs_world_dialog(-2); return; }
 #else
     if (va == 0x0058712Bu || va == 0x004FFA89u || va == 0x004976CBu || va == 0x00497705u ||
-        va == 0x004977CFu || va == 0x00497735u) return;
+        va == 0x004977CFu || va == 0x00497735u || va == 0x0056612Au) return;
 #endif
     int site = 0;
     while (site < SITE_COUNT && k_sites[site] != va) ++site;

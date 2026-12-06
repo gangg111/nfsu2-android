@@ -317,6 +317,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_UsbPad_nativeUsb
         if(found>=0){int waiting=-1;padCapture.compare_exchange_strong(waiting,found);}
         return;
     }
+    // A press while a movie plays skips it; that button stays away from the game until it is let go.
+    static uint32_t skipped=0;skipped&=held;
+    if(pressed&&requestGuestMovieSkip())skipped|=pressed;
+    buttons=jint(held&~skipped);
     if(pressed||std::fabs(axes[0])>.5f||std::fabs(axes[1])>.5f||axes[4]>.3f||axes[5]>.3f)gamepadUsed=true;
     gamepad.setKeyEmulation(!guestGamepadInUse());
     {std::lock_guard<std::mutex> lock(gamepadDevicesMutex);gamepad.raw(uint32_t(buttons),axes,guestDrivingControls(),setPadKey);}
@@ -376,6 +380,12 @@ static int32_t onInput(android_app*,AInputEvent* event){
     if(type!=AINPUT_EVENT_TYPE_KEY)return 0;
     // Any key of an accepted pad, whatever source it reports (pads in keyboard
     // mode send KEYBOARD); keys it does not map fall through to the table below.
+    // While a movie plays, the first press of any pad or keyboard key skips it and stays out of the game.
+    if(AKeyEvent_getAction(event)==AKEY_EVENT_ACTION_DOWN&&AKeyEvent_getRepeatCount(event)==0){
+        int32_t code=AKeyEvent_getKeyCode(event);
+        if(code!=AKEYCODE_VOLUME_UP&&code!=AKEYCODE_VOLUME_DOWN&&code!=AKEYCODE_VOLUME_MUTE&&code!=AKEYCODE_BUTTON_MODE&&
+           code!=AKEYCODE_HOME&&code!=AKEYCODE_APP_SWITCH&&code!=AKEYCODE_POWER&&requestGuestMovieSkip())return 1;
+    }
     bool padKey=false;
     if(acceptedGamepad(event)){std::lock_guard<std::mutex> lock(gamepadDevicesMutex);padKey=gamepad.key(event,padAxesFor(event),guestDrivingControls(),setPadKey);}
     if(padKey){notePadUse(event);publishPad();return 1;}
@@ -409,6 +419,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
     setGuestKey(unsigned(scan),down==JNI_TRUE);
     __android_log_print(ANDROID_LOG_INFO,"NFSU2","Android touch DIK=%02x down=%d",unsigned(scan),int(down));
 }
+extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeMovieSkip(JNIEnv*,jclass){return requestGuestMovieSkip()?JNI_TRUE:JNI_FALSE;}
 extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeDrivingControls(JNIEnv*,jclass){return guestDrivingControls()?JNI_TRUE:JNI_FALSE;}
 extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeTextFieldActive(JNIEnv*,jclass){return guestTextFieldActive()?JNI_TRUE:JNI_FALSE;}
 extern "C" JNIEXPORT jstring JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeTakeNotice(JNIEnv* env,jclass){

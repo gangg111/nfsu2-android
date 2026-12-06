@@ -31,7 +31,8 @@ abstract class UsbPad {
     private UsbEndpoint in,out;
     private Thread reader;
     private volatile boolean active,running;
-    private boolean asked,registered;
+    private boolean asked,registered,pending;
+    private long refusedAt;
     protected final java.util.concurrent.ExecutorService writer=java.util.concurrent.Executors.newSingleThreadExecutor();
 
     /** buttons: GamepadInput::Button bits; axes: left x, y, right x, y (-1..1, y down), L2, R2 (0..1). */
@@ -59,6 +60,10 @@ abstract class UsbPad {
     protected abstract byte[] quiet();
     protected abstract String kind();
 
+    /** Gets Rumble's steady mix for pads Android reads (left, right handle) instead of the game's levels. */
+    boolean steadyMix(){return false;}
+    /** Whether its input reaches the game through nativeUsbPad (not for a pad Android still reads). */
+    protected boolean feedsGame(){return true;}
     /** Handle motors (left heavy, right light) and the Xbox trigger motors, 0..255. */
     void motors(int left,int right,int leftTrigger,int rightTrigger){}
     boolean hasTriggerMotors(){return false;}
@@ -80,13 +85,15 @@ abstract class UsbPad {
             String action=intent.getAction();
             if(UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)){
                 if(which!=null&&device!=null&&which.getDeviceId()==device.getDeviceId())close();
-                asked=false;return;
+                asked=pending=false;refusedAt=0;return;
             }
-            if(UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)){asked=false;start();return;}
+            if(UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)){asked=false;if(resumed)start();return;}
             if(permission.equals(action)&&which!=null){
                 boolean granted=intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED,false);
                 android.util.Log.i("NFS",kind()+" USB permission "+(granted?"granted":"refused")+" for "+which.getProductName());
-                if(granted)open(which);
+                pending=false;
+                if(granted)open(which);else refusedAt=android.os.SystemClock.uptimeMillis();
+                if(!resumed&&!active)unregister();
             }
         }
     };
@@ -101,12 +108,16 @@ abstract class UsbPad {
             else context.registerReceiver(receiver,filter);
             registered=true;
         }
+        resumed=true;
         if(active)return;
+        // A refused (or touched-away: an outside tap cancels Android's dialog) request is asked again when the
+        // player comes back to the game later, not on the resume the dialog itself caused.
+        if(asked&&!pending&&refusedAt>0&&android.os.SystemClock.uptimeMillis()-refusedAt>3000){asked=false;refusedAt=0;}
         for(UsbDevice candidate:manager.getDeviceList().values()){
             if(match(candidate)==null)continue;
             if(manager.hasPermission(candidate)){open(candidate);return;}
             if(asked)return;
-            asked=true;
+            asked=true;pending=true;refusedAt=0;
             Intent intent=new Intent(permission).setPackage(context.getPackageName());
             int flags=Build.VERSION.SDK_INT>=31?PendingIntent.FLAG_MUTABLE:0;
             manager.requestPermission(candidate,PendingIntent.getBroadcast(context,permission.hashCode(),intent,flags));
@@ -114,8 +125,15 @@ abstract class UsbPad {
             return;
         }
     }
+    /** From onPause. The receiver stays while Android's permission dialog (which pauses the game) is up, or
+     *  its answer would be lost. */
     void stop(){
+        resumed=false;
         close();
+        if(!pending)unregister();
+    }
+    private boolean resumed;
+    private void unregister(){
         if(registered){try{context.unregisterReceiver(receiver);}catch(IllegalArgumentException ignored){}registered=false;}
     }
 
@@ -151,18 +169,20 @@ abstract class UsbPad {
         reset();
         guideDown=rested=false;menuNav=swallow=0;menuState=0;
         device=null;
-        if(was){nativeUsbPad(0,new float[6]);new android.os.Handler(android.os.Looper.getMainLooper()).post(changed);}
+        if(was){if(feedsGame())nativeUsbPad(0,new float[6]);new android.os.Handler(android.os.Looper.getMainLooper()).post(changed);}
     }
     /** Forgets what was last sent, after the pad is let go. */
     protected void reset(){}
 
-    protected synchronized void send(byte[] packet){
-        UsbDeviceConnection c=connection;if(c==null||out==null)return;
+    /** Returns the bytes written, -1 on a failure. */
+    protected synchronized int send(byte[] packet){
+        UsbDeviceConnection c=connection;if(c==null||out==null)return -1;
         int n=c.bulkTransfer(out,packet,packet.length,100);
         ++sent;if(n!=packet.length)++failed;
         long now=System.currentTimeMillis();
         if(now-sendLogged>5000){sendLogged=now;
             android.util.Log.i("NFS",kind()+" USB output: "+sent+" reports, "+failed+" failed (last "+n+" of "+packet.length+" bytes)");}
+        return n;
     }
     private int sent,failed;private long sendLogged;
     /** Sends from the writer thread, so the caller (the main thread) never waits for USB. */

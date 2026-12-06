@@ -14,6 +14,8 @@ void setGuestDisplaySize(unsigned width,unsigned height);
 // The window changed its size while the game runs: a new render size and the game's own mode change.
 void guestDisplayResized(unsigned width,unsigned height);
 void setGuestKey(unsigned scan,bool down);
+/** A movie is playing: ends it (the press is the player's skip and should not reach the game). */
+bool requestGuestMovieSkip();
 void clearGuestInput();
 bool guestDrivingControls();
 /** A game text field (profile name and the like) is waiting for typed characters. */

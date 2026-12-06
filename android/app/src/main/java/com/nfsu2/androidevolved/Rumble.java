@@ -74,7 +74,8 @@ final class Rumble {
         // only when a motor changes by a step.
         int[] mix=carMotors(toPad&&drivingNow,strength,s,w,false,true);
         for(int i=0;i<4;i++)mix[i]=mix[i]<STEP/2?0:Math.min(255,Math.round(mix[i]/(float)STEP)*STEP);
-        if(!java.util.Arrays.equals(mix,padSent)){padSent=mix;for(int id:pads)padVibrate(id,mix);}
+        if(!java.util.Arrays.equals(mix,padSent)){padSent=mix;for(int id:pads)padVibrate(id,mix);
+            for(UsbPad pad:usb)if(pad.active()&&pad.steadyMix())pad.motors(mix[0],mix[1],mix[2],mix[3]);}
         float hapticGain=toPad?strength*handlePeak:0;
         for(UsbPad pad:usb)if(pad.active()&&pad.hasHaptics())pad.haptics(hapticGain,((levels>>8)&255)/255f*strength,(levels&255)/255f*strength,drivingNow);
         adaptiveTriggers(drivingNow,(levels>>8)&255,levels&255,car);
@@ -89,7 +90,7 @@ final class Rumble {
         if(strong>0||weak>0)usbVibrate(0,0);
         for(int v:padSent)if(v>0){for(int id:pads)padVibrate(id,new int[4]);break;}
         padSent=new int[4];
-        for(UsbPad pad:usb){pad.triggers(null,null);pad.haptics(0,0,0,false);if(pad.hasTriggerMotors())pad.motors(0,0,0,0);}
+        for(UsbPad pad:usb){pad.triggers(null,null);pad.haptics(0,0,0,false);if(pad.hasTriggerMotors()||pad.steadyMix())pad.motors(0,0,0,0);}
         if(phone>0)phoneVibrate(0);
         strong=weak=phone=0;
     }
@@ -134,7 +135,7 @@ final class Rumble {
     /** Pads on USB (UsbPad): knocks in the heavy handle and the Xbox trigger motors, road texture in the light handle. */
     private void usbVibrate(int strongLevel,int weakLevel){
         int trigger=triggerLevel(strongLevel);
-        for(UsbPad pad:usb)if(pad.active()&&!pad.hasTriggerMotors())pad.motors(handleLevel(strongLevel),handleLevel(weakLevel),trigger,trigger);
+        for(UsbPad pad:usb)if(pad.active()&&!pad.hasTriggerMotors()&&!pad.steadyMix())pad.motors(handleLevel(strongLevel),handleLevel(weakLevel),trigger,trigger);
     }
     /**
      * DualSense adaptive triggers and light bar while driving. The gas (R2) gives a light resistance past the

@@ -974,6 +974,26 @@ std::chrono::steady_clock::time_point acctSentAt{};
 uint32_t acctLostText=0;
 } // namespace
 
+// 0x8383AC is set while a movie plays and 0x8383A4 holds its player (0x566020 starts one,
+// 0x5660F0 updates it every frame and ends it when 0x531DF0 says it finished).
+static std::atomic<uint32_t> movieSkipPlayer{0};   // the player the press was meant for
+static std::atomic<int64_t> movieSkipAt{0};
+static int64_t movieClockMs(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+bool requestGuestMovieSkip(){
+    if(!memory||!read32(0x8383ACu))return false;
+    uint32_t player=read32(0x8383A4u);if(!player)return false;
+    movieSkipAt=movieClockMs();
+    if(movieSkipPlayer.exchange(player)!=player)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Movie skip requested");
+    return true;
+}
+// A request left over from a movie that ended on its own does not skip the next one.
+extern "C" int nfs_movie_skip_take(void){
+    uint32_t player=movieSkipPlayer.exchange(0);
+    if(!player||player!=read32(0x8383A4u)||movieClockMs()-movieSkipAt.load()>500)return 0;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Movie skipped");
+    return 1;
+}
+
 // The eahub.eu community server answers an "acct" (create account) request for a
 // name that is already taken by dropping the connection instead of with "dupl",
 // so the game showed "lost connection to the EA Server". For a minute after that

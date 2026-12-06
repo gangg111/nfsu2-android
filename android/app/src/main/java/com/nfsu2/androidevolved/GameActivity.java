@@ -53,6 +53,8 @@ public final class GameActivity extends NativeActivity {
     private Runnable statusHideTask;
     private static native void nativeKey(int scan, boolean down);
     private static native boolean nativeDrivingControls();
+    /** A movie is playing: ends it and returns true (the touch is the skip, not the game's). */
+    private static native boolean nativeMovieSkip();
     private static native boolean nativeTextFieldActive();
     private boolean textFieldActive;
     private static native boolean nativeGamepadUsed();
@@ -83,13 +85,15 @@ public final class GameActivity extends NativeActivity {
     private void setTouchKey(int scan,boolean down) {
         // The game's text field (0x551270) cancels only on the typed character 27, not on the DirectInput
         // Escape key: with the field open, X types Esc into it instead (and puts the keyboard away).
+        // A touch button pressed while a movie plays only skips the movie.
+        if(down&&nativeMovieSkip())return;
         if(scan==0x01&&(down?nativeTextFieldActive():escTyped)) {
             if(down){escTyped=true;nativeTypeChars(new int[]{27});hideTyping();}else escTyped=false;
             return;
         }
         touchKeys[scan]=down;sendCombinedKey(scan);
     }
-    private boolean escTyped;
+    private boolean escTyped,skipTap;
     private void setTiltKeys(boolean left,boolean right) {tiltLeft=left;tiltRight=right;sendCombinedKey(0xcb);sendCombinedKey(0xcd);}
     private void updateTiltSensor() {
         if(tiltSensors==null)return;tiltSensors.unregisterListener(tiltListener);setTiltKeys(false,false);
@@ -154,6 +158,8 @@ public final class GameActivity extends NativeActivity {
         padGlyph=glyph;if(menu!=null)menu.refresh();
         if(touchControls!=null)touchControls.setGamepadConnected(connected);
         nativeGamepadConnected(connected);
+        // A GameSir pad plugged in while playing: its motors are reached over Bluetooth.
+        if(gameSirUsb!=null)gameSirUsb.devicesChanged();
     }
     private int padGlyph;   // the back button the overlay shows: 0 none, 1 Xbox B, 2 PlayStation circle
     private static native void nativeGamepadAxes(int[] flat);
@@ -232,6 +238,7 @@ public final class GameActivity extends NativeActivity {
     private Rumble rumble;
     private XboxUsb xboxUsb;
     private DualSenseUsb dualSenseUsb;
+    private GameSirPad gameSirUsb;
     private int rumbleMode=Rumble.AUTO;
     private float rumbleStrength=1f,rumbleHandles=1f,rumbleTriggers=.2f,rumbleAdaptive=.6f,padSpeaker=1f;
     private boolean padSpeakerOn=true;
@@ -785,7 +792,8 @@ public final class GameActivity extends NativeActivity {
         DualSenseUsb.speakerVolume(padSpeakerOn?padSpeaker:0);
         xboxUsb=new XboxUsb(this,this::updateGamepads);
         dualSenseUsb=new DualSenseUsb(this,this::updateGamepads);
-        rumble=new Rumble(this,xboxUsb,dualSenseUsb);rumble.setPeaks(rumbleHandles,rumbleTriggers);rumble.setAdaptive(rumbleAdaptive);
+        gameSirUsb=new GameSirPad(this,this::updateGamepads);
+        rumble=new Rumble(this,xboxUsb,dualSenseUsb,gameSirUsb);rumble.setPeaks(rumbleHandles,rumbleTriggers);rumble.setAdaptive(rumbleAdaptive);
         nativeGpuTurbo(gpuTurbo);
         loadPadActions(options.getString("pad.actions",""));
         if(frameGenerationReady&&frameGeneration>1)applyFrameGeneration();
@@ -819,8 +827,9 @@ public final class GameActivity extends NativeActivity {
         // the whole gesture (down, moves, up) only brings the keyboard up. Once the keyboard is out,
         // taps reach the game again (its buttons, or a click to confirm).
         touchControls.setPointer((x,y,phase)->{
-            if(phase==0)swallowTap=nativeTextFieldActive()&&(typing==null||!typing.hasFocus());
-            if(swallowTap){if(phase==0)showTyping();return;}
+            if(phase==0&&nativeMovieSkip()){swallowTap=true;skipTap=true;return;}
+            if(phase==0){swallowTap=nativeTextFieldActive()&&(typing==null||!typing.hasFocus());skipTap=false;}
+            if(swallowTap){if(phase==0&&!skipTap)showTyping();return;}
             nativePointer(x,y,phase);
         });
         // The menus share the controls' window: drawn over them, and invisible to touches while closed.
@@ -898,6 +907,7 @@ public final class GameActivity extends NativeActivity {
         if (rumble != null) rumble.stop();
         if (xboxUsb != null) xboxUsb.stop();
         if (dualSenseUsb != null) dualSenseUsb.stop();
+        if (gameSirUsb != null) gameSirUsb.stop();
         if (controlsWindow != null) controlsWindow.dismiss();
         super.onPause();
     }
@@ -910,6 +920,7 @@ public final class GameActivity extends NativeActivity {
         if(inputManager!=null){inputManager.registerInputDeviceListener(gamepadListener,null);updateGamepads();}
         if(xboxUsb!=null)xboxUsb.start();
         if(dualSenseUsb!=null)dualSenseUsb.start();
+        if(gameSirUsb!=null)gameSirUsb.start();
         if(touchControls!=null) {touchControls.removeCallbacks(updateControlMode);touchControls.post(updateControlMode);
             touchControls.removeCallbacks(rumbleTick);touchControls.post(rumbleTick);}
         if(telemetry!=null){telemetry.removeCallbacks(telemetrySample);telemetry.post(telemetrySample);}
@@ -932,6 +943,7 @@ public final class GameActivity extends NativeActivity {
         super.onRequestPermissionsResult(code, permissions, results);
         // NativeActivity may stay resumed when a runtime permission dialog closes.
         if (code == 1 && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) recreate();
+        if (code == 7 && gameSirUsb != null) gameSirUsb.devicesChanged();   // Bluetooth, for the GameSir motors
     }
     @Override protected void onDestroy() {
         super.onDestroy();
