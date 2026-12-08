@@ -1,0 +1,842 @@
+From 8db19ee6cf16c36190a5f585b60f0c32e1eb7669 Mon Sep 17 00:00:00 2001
+From: Artur <gangg111@tlen.pl>
+Date: Mon, 7 Dec 2026 21:15:21 +0100
+Subject: [PATCH] lift32: keep each function's x87 registers in C locals
+ (opt-in)
+
+The lifted x87 stack is global, and guest memory stores go through plain
+pointers under -fno-strict-aliasing, so x87-heavy functions reloaded and
+stored the stack around every operation. NFS Most Wanted's sub_006BE800 was
+1201 ARM64 instructions with 359 loads and 367 stores for 16 FP operations.
+
+x87promote.py rewrites a function's emitted C: the values it pushes live in
+locals _F0.._F7 (with their int64 shadows) above the global stack, and go
+back to it before every call, return, tail jump or hook, so callees see the
+original stack. Joins reached with different depths start from the global
+stack and the edges into them spill first. Lifter(promote_x87=True) enables
+it; the default output is unchanged (checked on all of MW: same C).
+
+Result on MW: all 5547 x87 functions promoted; sub_006BE800 is 300 ARM64
+instructions, 96 loads, 50 stores; game code per frame in a race went from
+18.6 to 14.6 million cycles (median, profiler, same bridge cost per call).
+
+difftest: --promote-x87, four multi-instruction x87 cases, and
+RECOMP_SHARED_DATA / RECOMP_WEAK / RECOMP_X87_DATA overridable so the
+single-file test program avoids MinGW's weak-data layout bug (g_st_i64
+overlapped the general registers). 254/254 in all modes; on 600 real MW
+floating-point functions the promoted lift matches the global one exactly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/recomp32/recomp_types.h |   6 +
+ tests/test_difftest.py          |  35 ++++
+ tests/test_x87promote.py        | 105 ++++++++++
+ tools/lift/difftest.py          |  49 ++++-
+ tools/lift/lift32.py            |  61 +++++-
+ tools/lift/x87promote.py        | 337 ++++++++++++++++++++++++++++++++
+ 6 files changed, 580 insertions(+), 13 deletions(-)
+ create mode 100644 tests/test_difftest.py
+ create mode 100644 tests/test_x87promote.py
+ create mode 100644 tools/lift/x87promote.py
+
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 9d56dd3..9edfd80 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -51,11 +51,13 @@ extern uint32_t g_ebx, g_esi, g_edi, g_ebp;
+  * (lifted code and runtime) must agree on this macro; the header defines the
+  * storage (weak), so a runtime must not define g_st itself. */
+ #define RECOMP_X87_SLOTS 256
++#ifndef RECOMP_X87_DATA   /* a single-file program (difftest) may define it empty */
+ #if defined(_MSC_VER)
+ #define RECOMP_X87_DATA __declspec(selectany)
+ #else
+ #define RECOMP_X87_DATA __attribute__((weak))
+ #endif
++#endif
+ RECOMP_X87_DATA double  g_st_win[RECOMP_X87_SLOTS];
+ RECOMP_X87_DATA int64_t g_st_i64_win[RECOMP_X87_SLOTS];
+ RECOMP_X87_DATA int     g_fp_sp = RECOMP_X87_SLOTS / 2;
+@@ -75,11 +77,13 @@ extern uint16_t g_fpu_cw;
+  * black). So every `ret` publishes the state and every call picks it back up;
+  * where the caller overwrites the flags first, the compiler drops the loads.
+  * Defined here, weakly, so no project's runtime has to. */
++#ifndef RECOMP_WEAK   /* a single-file program (difftest) may define it empty */
+ #if defined(_MSC_VER)
+ #define RECOMP_WEAK __declspec(selectany)
+ #else
+ #define RECOMP_WEAK __attribute__((weak))
+ #endif
++#endif
+ RECOMP_WEAK uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
+ #define RECOMP_FLAGS_OUT() (g_flag_k = _flag_k, g_flag_a = _flag_a, g_flag_b = _flag_b, g_flag_cf = _cf)
+ #define RECOMP_FLAGS_IN()  (_flag_k = g_flag_k, _flag_a = g_flag_a, _flag_b = g_flag_b, _cf = g_flag_cf)
+@@ -863,11 +867,13 @@ static inline uint64_t mmx_pcmpgtw(uint64_t a, uint64_t b) {
+  *
+  * selectany/weak: one shared instance, defined by the header itself, so no
+  * project runtime has to grow a definition for it. */
++#ifndef RECOMP_SHARED_DATA   /* a single-file program (difftest) may define it empty */
+ #if defined(_MSC_VER)
+ #define RECOMP_SHARED_DATA __declspec(selectany)
+ #else
+ #define RECOMP_SHARED_DATA __attribute__((weak))
+ #endif
++#endif
+ #ifdef RECOMP_X87_WINDOW
+ /* Unbalanced code can walk the window to an end of the buffer; move the eight
+  * live registers back to the middle (rare: balanced code stays put). Slots
+diff --git a/tests/test_difftest.py b/tests/test_difftest.py
+new file mode 100644
+index 0000000..b47ece3
+--- /dev/null
++++ b/tests/test_difftest.py
+@@ -0,0 +1,35 @@
++"""difftest --promote-x87: the generated C holds the x87 stack in locals.
++
++Input: difftest's own cases. Expected text is derived by hand from the case
++bytes: x87seq.chain is fld; fmul; fld; faddp; fld st0; fmulp; fstp, so the depth
++goes 1, 1, 2, 1, 2, 1, 0: it peaks at two values (_F0, _F1) and ends empty (no flush); a non-x87 case gets no
++locals.
++"""
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'lift'))
++import difftest  # noqa: E402
++
++
++def _case(name):
++    return next(c for c in difftest.CASES if c.name == name)
++
++
++def test_promoted_chain_uses_two_locals_and_no_global_stack():
++    difftest.PROMOTE_X87 = True
++    try:
++        src = difftest.build_c([_case('x87seq.chain')])
++    finally:
++        difftest.PROMOTE_X87 = False
++    body = src[src.index('static void case_0'):]
++    assert 'double _F0 = 0.0, _F1 = 0.0;' in body
++    assert '_F2' not in body
++    assert 'fp_push(' not in body and 'fp_pop(' not in body
++
++
++def test_unpromoted_build_is_unchanged():
++    src = difftest.build_c([_case('x87seq.chain')])
++    body = src[src.index('static void case_0'):]
++    assert '_F0' not in body
++    assert body.count('fp_push(') == 3
+diff --git a/tests/test_x87promote.py b/tests/test_x87promote.py
+new file mode 100644
+index 0000000..7510571
+--- /dev/null
++++ b/tests/test_x87promote.py
+@@ -0,0 +1,105 @@
++"""x87promote: the x87 stack of a lifted function moved into C locals.
++
++Input: lines of C as lift32 emits them for x87 instructions (fp_push, fp_pop,
++_st[i], fp_xch, g_st_i64[i]). Expected outputs are derived by hand from the
++rule table in x87promote's docstring (ST(i) is local _F[d-1-i] while i < d,
++global _st[i-d] after), not from running the code.
++"""
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'lift'))
++from x87promote import promote, promote_straight  # noqa: E402
++
++
++def test_push_push_faddp_then_flush():
++    # fld1; fld st (2.0); faddp: depth 0 -> 1 -> 2 -> 1, so ST0 = _F0 at the end
++    body, decl = promote_straight(['fp_push(1.0);', 'fp_push(2.0);',
++                                   '{ double _v = fp_pop(); _st[1 - 1] += _v; }'.replace('1 - 1', '0')])
++    assert body == ['(_FI0 = 0, _F0 = (1.0));',
++                    '(_FI1 = 0, _F1 = (2.0));',
++                    '{ double _v = _F1; _F0 += _v; }',
++                    'fp_push(_F0); g_st_i64[0] = _FI0;']
++    assert decl.startswith('double _F0 = 0.0, _F1 = 0.0;')
++
++
++def test_read_below_entry_stays_global():
++    # depth 0: ST0 belongs to the caller (an argument left on the stack)
++    body, decl = promote_straight(['_st[0] *= 2.0;', '(void)fp_pop();'])
++    assert body == ['_st[0] *= 2.0;', '(void)fp_pop();']
++    assert decl == ''
++
++
++def test_fxch_between_local_and_global():
++    # one local value over the global stack: ST1 is the global ST0
++    body, _ = promote_straight(['fp_push(3.0);', 'fp_xch(1);'])
++    assert body[1] == ('do { double _t = _F0; _F0 = _st[0]; _st[0] = _t; '
++                       'int64_t _ti = _FI0; _FI0 = g_st_i64[0]; g_st_i64[0] = _ti; } while (0);')
++
++
++def test_call_flushes_before_and_reads_result_globally():
++    # fld; call; fstp: the call must see the pushed value on the global stack,
++    # and the value after it is the global ST0 (what the callee left)
++    blocks = [(0x1000, [('insn', 'fld', ['fp_push(*(double*)ADDR(esi));']),
++                        ('insn', 'call', ['RECOMP_CALL(sub_00401000);']),
++                        ('insn', 'fstp', ['{ double _v = fp_pop(); *(double*)ADDR(edi) = _v; }']),
++                        ('insn', 'ret', ['RECOMP_RETURN();'])])]
++    out, decl = promote(blocks, 0x1000, lambda _: False)
++    items = out[0][1]
++    assert items[1][2] == ['fp_push(_F0); g_st_i64[0] = _FI0;', 'RECOMP_CALL(sub_00401000);']
++    assert items[2][2] == ['{ double _v = fp_pop(); *(double*)ADDR(edi) = _v; }']
++    assert 'double _F0' in decl
++
++
++def test_join_with_two_depths_spills_on_the_back_edge():
++    # a loop pushing once per iteration: L_1000 is reached with depth 0 (entry)
++    # and 1 (back edge), so it starts from the global stack and the back edge
++    # pushes its local first; the fall-through keeps it local until the ret
++    blocks = [(0x1000, [('insn', 'fld1', ['fp_push(1.0);']),
++                        ('insn', 'jne', ['if (c) goto L_00001000;'])]),
++              (0x1010, [('insn', 'ret', ['RECOMP_RETURN();'])])]
++    out, _ = promote(blocks, 0x1000, lambda label: label == 0x1000)
++    assert out[0][1][1][2] == ['if (c) { fp_push(_F0); g_st_i64[0] = _FI0; goto L_00001000; }']
++    assert out[1][1][0][2] == ['fp_push(_F0); g_st_i64[0] = _FI0;', 'RECOMP_RETURN();']
++
++
++def test_fall_through_into_zero_join_spills_at_block_end():
++    # L_1000: fld1; je L_1010 (depth 1) / falls into L_1008: call (flush, depth 0)
++    # then falls into L_1010: reached with 1 and 0 -> zero join; the je spills
++    # inside its branch, L_1008 has nothing left to spill
++    blocks = [(0x1000, [('insn', 'fld1', ['fp_push(1.0);']),
++                        ('insn', 'je', ['if (c) goto L_00001010;'])]),
++              (0x1008, [('insn', 'call', ['RECOMP_CALL(sub_00402000);'])]),
++              (0x1010, [('insn', 'fstp', ['{ double _v = fp_pop(); *(double*)ADDR(edi) = _v; }']),
++                        ('insn', 'ret', ['RECOMP_RETURN();'])])]
++    falls = {0x1000: True, 0x1008: True, 0x1010: False}
++    out, _ = promote(blocks, 0x1000, lambda label: falls[label])
++    assert out[0][1][1][2] == ['if (c) { fp_push(_F0); g_st_i64[0] = _FI0; goto L_00001010; }']
++    assert out[2][1][0][2] == ['{ double _v = fp_pop(); *(double*)ADDR(edi) = _v; }']
++
++
++def test_join_with_equal_depths_is_promoted():
++    # both arms push one value and meet at L_1020
++    blocks = [(0x1000, [('insn', 'je', ['if (c) goto L_00001010;'])]),
++              (0x1004, [('insn', 'fld1', ['fp_push(1.0);']),
++                        ('insn', 'jmp', ['goto L_00001020;'])]),
++              (0x1010, [('insn', 'fldz', ['fp_push(0.0);'])]),
++              (0x1020, [('insn', 'fstp', ['{ double _v = fp_pop(); *(double*)ADDR(edi) = _v; }']),
++                        ('insn', 'ret', ['RECOMP_RETURN();'])])]
++    falls = {0x1000: True, 0x1004: False, 0x1010: True, 0x1020: False}
++    out, _ = promote(blocks, 0x1000, lambda label: falls[label])
++    assert out[3][1][0][2] == ['{ double _v = _F0; *(double*)ADDR(edi) = _v; }']
++
++
++def test_foreign_access_keeps_global_stack():
++    assert promote([(0, [('insn', 'x', ['g_st[0] = 1.0; fp_push(2.0);'])])], 0, lambda _: False) is None
++
++
++def test_comment_text_is_not_rewritten():
++    body, _ = promote_straight(['fp_push(_st[0]); /* fld st(0): fp_push(_st[0]) */'])
++    assert body[0] == '(_FI0 = 0, _F0 = (_st[0])); /* fld st(0): fp_push(_st[0]) */'
++
++
++def test_fnstsw_top_counts_local_values():
++    body, _ = promote_straight(['fp_push(1.0);', 'eax = (uint32_t)-_fp_top;', '(void)fp_pop();'])
++    assert body[1] == 'eax = (uint32_t)-(_fp_top + 1);'
+diff --git a/tools/lift/difftest.py b/tools/lift/difftest.py
+index e7d7b7b..2d2b5ac 100644
+--- a/tools/lift/difftest.py
++++ b/tools/lift/difftest.py
+@@ -41,6 +41,7 @@ from unicorn import Uc, UC_ARCH_X86, UC_MODE_32
+ from unicorn import x86_const as X
+ 
+ from tools.lift.lift32 import Lifter
++from tools.lift.x87promote import promote_straight
+ 
+ # One guest window, shared by both machines: code at the bottom, a scratch page
+ # for memory operands, a stack in the middle. Small enough that comparing every
+@@ -729,6 +730,23 @@ def _x87_forms():
+ 
+ CASES += _x87_forms()
+ 
++# Sequences that keep several values on the stack, for --promote-x87 (locals
++# instead of the global stack): the int64 shadow travels with its value, and
++# fnstsw reports TOP for the values held in locals too.
++CASES += [
++    Case('x87seq.fild64.exact', bytes.fromhex('df2e' 'df3f'),       # fild qword [esi]; fistp qword [edi]
++         mem={SCRATCH: struct.pack('<q', (1 << 60) + 1)}),
++    Case('x87seq.fild64.fld1.fxch', bytes.fromhex('df2e' 'd9e8' 'd9c9' 'df3f' 'dd5f08'),
++         # fild qword [esi]; fld1; fxch st(1); fistp qword [edi]; fstp qword [edi+8]
++         mem={SCRATCH: struct.pack('<q', (1 << 60) + 3)}),
++    Case('x87seq.fnstsw.depth2', bytes.fromhex('dd06' 'dd4608' 'd8d1' 'dfe0' 'dd1f' 'dd5f08'),
++         # fld [esi]; fld [esi+8]; fcom st(1); fnstsw ax; fstp [edi]; fstp [edi+8]
++         mem={SCRATCH: struct.pack('<dd', 2.0, 3.0)}, undef=('OF',)),
++    Case('x87seq.chain', bytes.fromhex('dd06' 'dc4e08' 'dd4610' 'dec1' 'd9c0' 'dec9' 'dd1f'),
++         # fld [esi]; fmul qword [esi+8]; fld [esi+16]; faddp; fld st0; fmulp; fstp [edi]
++         mem={SCRATCH: struct.pack('<ddd', 1.5, -2.25, 0.75)}),
++]
++
+ 
+ # ---------------------------------------------------------------- reference
+ 
+@@ -822,6 +840,12 @@ def lift_case(case):
+ 
+ PRELUDE = r'''/* generated by tools/lift/difftest.py -- do not edit */
+ #define RECOMP_GENERATED_CODE
++/* One translation unit: plain definitions. MinGW lays out initialised weak
++   data with the wrong size, so g_st_i64 overlapped g_eax..g_edi and every x87
++   push zeroed the general registers (81 x87 cases failed on Windows). */
++#define RECOMP_SHARED_DATA
++#define RECOMP_WEAK
++#define RECOMP_X87_DATA
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -830,7 +854,9 @@ PRELUDE = r'''/* generated by tools/lift/difftest.py -- do not edit */
+ #include "recomp_types.h"
+ 
+ uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
++#ifndef RECOMP_X87_WINDOW
+ double   g_st[8];
++#endif
+ int      g_fp_top;
+ /* Round to nearest, all exceptions masked, and precision control = double
+    (53-bit) rather than the x87 default of extended (64-bit).
+@@ -877,10 +903,18 @@ def c_bytes(data):
+     return ', '.join(f'0x{b:02X}' for b in data)
+ 
+ 
++PROMOTE_X87 = False
++
++
+ def build_c(cases):
+     out = [PRELUDE % (BASE, SIZE)]
+     for i, case in enumerate(cases):
+-        out.append(CASE_FN % (i, case.name, '\n'.join(lift_case(case))))
++        body = lift_case(case)
++        if PROMOTE_X87:
++            promoted, decl = promote_straight(body)
++            if promoted is not None:
++                body = (['    ' + decl] if decl else []) + promoted
++        out.append(CASE_FN % (i, case.name, '\n'.join(body)))
+ 
+     out.append('int main(void) {\n'
+                '    uint32_t i;\n'
+@@ -903,7 +937,7 @@ def build_c(cases):
+     g_edx = 0x{regs['edx']:08X}u; g_ebx = 0x{regs['ebx']:08X}u;
+     g_esp = 0x{regs['esp']:08X}u; g_ebp = 0x{regs['ebp']:08X}u;
+     g_esi = 0x{regs['esi']:08X}u; g_edi = 0x{regs['edi']:08X}u;
+-    memset(g_st, 0, sizeof g_st); g_fp_top = 0;
++    memset(g_st, 0, 8 * sizeof(double)); g_fp_top = 0;
+     memset(g_xmm, 0, sizeof g_xmm); memset(g_mm, 0, sizeof g_mm); g_mxcsr = 0x1F80;
+     out_eflags = 0;
+     case_{i}();
+@@ -939,7 +973,7 @@ def compilers():
+     return found
+ 
+ 
+-def run_lifted(cases, workdir, keep):
++def run_lifted(cases, workdir, keep, defines=()):
+     src = os.path.join(workdir, 'difftest.c')
+     exe = os.path.join(workdir, 'difftest.exe')
+     with open(src, 'w') as f:
+@@ -952,7 +986,7 @@ def run_lifted(cases, workdir, keep):
+     # rather than the first that exists.
+     err = ''
+     for cc in compilers():
+-        r = subprocess.run([cc, '-O0', '-g', '-w', '-I', include, src, '-o', exe],
++        r = subprocess.run([cc, '-O0', '-g', '-w', *[f'-D{d}' for d in defines], '-I', include, src, '-o', exe],
+                            capture_output=True, text=True)
+         if r.returncode == 0:
+             break
+@@ -1023,8 +1057,13 @@ def main():
+     ap = argparse.ArgumentParser(description='differential test: lifted C vs Unicorn')
+     ap.add_argument('-k', '--filter', help='only cases whose name contains this')
+     ap.add_argument('--keep', action='store_true', help='keep the generated C')
++    ap.add_argument('-D', dest='defines', action='append', default=[], help='define a macro for the lifted C (e.g. RECOMP_X87_WINDOW)')
+     ap.add_argument('-v', '--verbose', action='store_true', help='show passing cases')
++    ap.add_argument('--promote-x87', action='store_true',
++                    help='lift with the x87 stack in locals (x87promote.py), flushed at the end')
+     args = ap.parse_args()
++    global PROMOTE_X87
++    PROMOTE_X87 = args.promote_x87
+ 
+     cases = [c for c in CASES if not args.filter or args.filter in c.name]
+     if not cases:
+@@ -1032,7 +1071,7 @@ def main():
+ 
+     workdir = tempfile.mkdtemp(prefix='difftest-')
+     try:
+-        lifted = run_lifted(cases, workdir, args.keep)
++        lifted = run_lifted(cases, workdir, args.keep, args.defines)
+     finally:
+         if args.keep:
+             print(f'generated source in {workdir}')
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 4e51fdb..ab5660e 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -229,17 +229,33 @@ FUNCTION_LOCALS = (
+ )
+ 
+ 
++import os as _os_x87, sys as _sys_x87
++if _os_x87.path.dirname(_os_x87.path.abspath(__file__)) not in _sys_x87.path:
++    _sys_x87.path.insert(0, _os_x87.path.dirname(_os_x87.path.abspath(__file__)))
++import x87promote  # noqa: E402
++from x87promote import promote as promote_x87  # noqa: E402
++
++
+ class Lifter:
++    # Any reference to the x87 model (for the promoted/global statistics).
++    _X87_USE = re.compile(r'\bfp_push|\bfp_pop\b|(?<![A-Za-z0-9_])_st\[')
++
+     """Lifts x86 instructions to C code using a global register model."""
+ 
+     def __init__(self, iat_map: dict = None, func_names: dict = None,
+                  lifted: set = None, precise_sbb: bool = False,
+                  patch_sites: set = None, precise_carry: bool = False,
+-                 reloc=None, hook_sites: set = None):
++                 reloc=None, hook_sites: set = None, promote_x87: bool = False):
+         """
+         iat_map: VA -> (dll, func_name) for import resolution
+         func_names: VA -> name for known function names
+         """
++        # Hold each function's x87 registers in C locals instead of the global
++        # stack where its depth is static (x87promote.py). Opt-in per project.
++        self.promote_x87 = promote_x87
++        self.x87_stats = {'promoted': 0, 'global': 0}
++        self.x87_reasons = {}
++        self.x87_global_funcs = []
+         self.iat_map = iat_map or {}
+         self.func_names = func_names or {}
+         # VAs that will actually be emitted. Direct calls to anything else
+@@ -2127,8 +2143,17 @@ class Lifter:
+ 
+     def lift_basic_block(self, block) -> list:
+         """Lift an entire basic block to C code."""
++        return self._flatten_block(self._block_items(block))
++
++    @staticmethod
++    def _flatten_block(items) -> list:
++        return [line for item in items
++                for line in ([item[1]] if item[0] == 'raw' else item[2])]
++
++    def _block_items(self, block) -> list:
++        """A block as ('raw', line) and ('insn', mnemonic, [line, ...]) items."""
+         lines = []
+-        lines.append(f"L_{block.start:08X}:")
++        lines.append(('raw', f"L_{block.start:08X}:"))
+ 
+         emitted = 0
+         for insn in block.instructions:
+@@ -2141,12 +2166,12 @@ class Lifter:
+                     and self._labels:
+                 tgt = insn.get_branch_target()
+                 if tgt is not None and tgt <= insn.address and tgt in self._labels:
+-                    lines.append("    RECOMP_BACKEDGE();")
++                    lines.append(('raw', "    RECOMP_BACKEDGE();"))
+             if insn.address in self.hook_sites:
+-                lines.append(f"    RECOMP_HOOK(0x{insn.address:08X}u);")
++                lines.append(('raw', f"    RECOMP_HOOK(0x{insn.address:08X}u);"))
+             lifted = self.lift_instruction(insn)
++            lines.append(('insn', insn.mnemonic, [f"    {line}" for line in lifted]))
+             for line in lifted:
+-                lines.append(f"    {line}")
+                 if not line.lstrip().startswith('/*'):
+                     emitted += 1
+ 
+@@ -2156,7 +2181,7 @@ class Lifter:
+         # not compile. GTA1 never hit this; London has int3 padding that the
+         # data scan picks up as function starts.
+         if not emitted:
+-            lines.append("    ;")
++            lines.append(('raw', "    ;"))
+ 
+         return lines
+ 
+@@ -2193,6 +2218,7 @@ class Lifter:
+         # RECOMP_LOCAL_REGS keeps the eight registers in locals of this function
+         # (empty otherwise); declared before RECOMP_ENTER, which may call out.
+         lines.append(f"    RECOMP_REGS_LOCALS")
++        x87_decl_at = len(lines)
+         lines.append(f"    RECOMP_ENTER(0x{func.address:08X}u);")
+         lines.append(f"")
+ 
+@@ -2225,6 +2251,7 @@ class Lifter:
+ 
+         prev_end = None
+         prev_was_jcc = False
++        blocks = []
+         for addr in sorted_addrs:
+             block = func.blocks[addr]
+             carry = (prev_was_jcc and prev_end == addr and addr not in targeted)
+@@ -2234,8 +2261,26 @@ class Lifter:
+             prev_was_jcc = bool(last and last.mnemonic.startswith('j')
+                                 and last.mnemonic not in ('jmp',))
+             prev_end = (last.address + last.size) if last else None
+-            block_lines = self.lift_basic_block(block)
+-            lines.extend(block_lines)
++            blocks.append((addr, self._block_items(block)))
++
++        if self.promote_x87:
++            ends = {addr: (func.blocks[addr].instructions[-1].mnemonic
++                           if func.blocks[addr].instructions else '') for addr in sorted_addrs}
++            promoted = promote_x87(
++                blocks, func.address,
++                lambda a: ends[a] not in ('jmp', 'ret', 'retn', 'retf'))
++            if promoted is not None:
++                blocks, decl = promoted
++                lines.insert(x87_decl_at, f"    {decl}")
++                self.x87_stats['promoted'] += 1
++            elif any(self._X87_USE.search(l) for _, items in blocks
++                     for l in self._flatten_block(items)):
++                self.x87_stats['global'] += 1
++                reason = re.sub(r'L_[0-9A-F]{8}|\d+ and \d+', '#', x87promote.last_reason or '?')[:60]
++                self.x87_reasons[reason] = self.x87_reasons.get(reason, 0) + 1
++                self.x87_global_funcs.append((func.address, x87promote.last_reason))
++        for _, items in blocks:
++            lines.extend(self._flatten_block(items))
+             lines.append("")
+ 
+         lines.append("}")
+diff --git a/tools/lift/x87promote.py b/tools/lift/x87promote.py
+new file mode 100644
+index 0000000..6fe57d9
+--- /dev/null
++++ b/tools/lift/x87promote.py
+@@ -0,0 +1,337 @@
++"""Keep a lifted function's x87 registers in C locals.
++
++The lifted x87 stack is global (recomp_types.h: g_st / g_st_i64 / g_fp_top),
++because values cross calls (an float result in ST0, `_ftol` taking its argument
++there). Guest memory stores go through plain pointers and the runtime is built
++with -fno-strict-aliasing, so after every store the compiler has to assume the
++stack changed: x87-heavy functions turn into loads and stores of the stack
++around each arithmetic operation (NFS Most Wanted's sub_006BE800: 1201 ARM64
++instructions, 359 loads and 367 stores for 16 floating-point operations).
++
++This pass rewrites the text the lifter emitted, one function at a time. `d` is
++the number of values the function holds in locals _F0.._F7 (bottom first, with
++their int64 shadows _FI0.._FI7) above the global stack:
++
++    fp_push(v)      _F[d] = v, d + 1
++    fp_pop()        _F[d - 1], d - 1; the global pop when d is 0
++    _st[i]          _F[d - 1 - i] while i < d, else the global _st[i - d]
++    g_st_i64[i]     the same for the shadows
++    fp_xch(i)       a swap between locals, globals or one of each
++    _fp_top         _fp_top + d (the TOP field of fnstsw)
++
++Before every instruction that leaves the function or runs other code (a call,
++a return, a tail jump, a hook, an unimplemented instruction) the locals are
++pushed to the global stack ("flush") and d becomes 0, so callees see exactly
++the stack they would have seen before; a float a callee returns stays global
++and is read as _st[i >= d].
++
++d has to be known statically at every instruction: the entry of each block gets
++it from its predecessors (goto targets in the text, and falling through). A
++join reached with two depths (a loop that pushes without popping), a depth over
++eight, or a token this pass does not understand leaves the function exactly as
++the lifter wrote it.
++"""
++import re
++
++MAX_DEPTH = 8
++
++# Tokens of the x87 model the lifter emits (recomp_types.h macros).
++_TOKEN = re.compile(
++    r'(?P<push64>\bfp_push_i64\s*\()'
++    r'|(?P<push>\bfp_push\s*\()'
++    r'|(?P<pop>\bfp_pop\s*\(\s*\))'
++    r'|(?P<xch>\bfp_xch\s*\(\s*(?P<xi>\d+)\s*\))'
++    r'|(?P<st>(?<![A-Za-z0-9_])_st\s*\[\s*(?P<si>\d+)\s*\])'
++    r'|(?P<sh>\bg_st_i64\s*\[\s*(?P<hi>\d+)\s*\])'
++    r'|(?P<top>\b_fp_top\b)'
++)
++# Anything else that reaches the x87 state directly: the function is left alone.
++_FOREIGN = re.compile(r'(?<![A-Za-z0-9_])_st\b(?!\s*\[\s*\d+\s*\])|\bg_st\b|\bg_st_win\b'
++                      r'|\bg_st_i64_win\b|\bg_fp_sp\b|\bfp_window_recentre\b|\bg_fp_top\b'
++                      r'|\bg_st_i64\b(?!\s*\[\s*\d+\s*\])|\bfp_push_impl\b|\bfp_pop_impl\b')
++# An instruction with any of these runs code outside this function (or leaves
++# it): the stack goes back to its global form first.
++_EXITS = re.compile(r'\bRECOMP_CALL\b|\bRECOMP_ICALL\b|\bRECOMP_ITAIL\b|\bRECOMP_UNIMPL\b'
++                    r'|\bRECOMP_HOOK\b|\breturn\b|\bRECOMP_RETURN\b')
++_GOTO = re.compile(r'\bgoto\s+L_([0-9A-Fa-f]{8})\b')
++_GOTO_STMT = re.compile(r'\bgoto\s+L_([0-9A-Fa-f]{8})\s*;')
++# Comments and string literals are copied as they are.
++_SKIP = re.compile(r'/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
++
++
++class Unpromotable(Exception):
++    pass
++
++
++# Why the last promote() call left its function on the global stack (statistics).
++last_reason = None
++
++
++def _match_paren(text, i):
++    """Index just past the `)` closing the `(` before position i."""
++    depth = 1
++    while i < len(text):
++        c = text[i]
++        if c == '(':
++            depth += 1
++        elif c == ')':
++            depth -= 1
++            if depth == 0:
++                return i + 1
++        elif c == '/' and text.startswith('/*', i):
++            end = text.find('*/', i + 2)
++            i = end + 1 if end >= 0 else len(text)
++        i += 1
++    raise Unpromotable('unbalanced parentheses')
++
++
++def _statement_context(text, start, end):
++    """True when text[start:end] is a whole statement (`fp_pop();`)."""
++    before = text[:start].rstrip()
++    after = text[end:].lstrip()
++    return (not before or before[-1] in ';{}') and after.startswith(';')
++
++
++class _Rewriter:
++    def __init__(self):
++        self.d = 0
++        self.used = 0          # highest local index used, plus one
++
++    def _local(self, k):
++        self.used = max(self.used, k + 1)
++        return f'_F{k}', f'_FI{k}'
++
++    def _reg(self, i):
++        """(value, shadow) lvalues for ST(i) at the current depth."""
++        if i < self.d:
++            return self._local(self.d - 1 - i)
++        return f'_st[{i - self.d}]', f'g_st_i64[{i - self.d}]'
++
++    def code(self, text):
++        """Rewrite a piece of C without comments or strings."""
++        out, pos = [], 0
++        while True:
++            m = _TOKEN.search(text, pos)
++            if not m:
++                out.append(text[pos:])
++                return ''.join(out)
++            out.append(text[pos:m.start()])
++            if m.group('push64') or m.group('push'):
++                close = _match_paren(text, m.end())
++                arg = self.code(text[m.end():close - 1])
++                if self.d >= MAX_DEPTH:
++                    raise Unpromotable('x87 depth over eight')
++                f, fi = self._local(self.d)
++                if m.group('push64'):
++                    out.append(f'do {{ int64_t _pv = (int64_t)({arg}); {fi} = _pv; {f} = (double)_pv; }} while (0)')
++                else:
++                    out.append(f'({fi} = 0, {f} = ({arg}))')
++                self.d += 1
++                pos = close
++                continue
++            if m.group('pop'):
++                if self.d:
++                    f, _ = self._local(self.d - 1)
++                    self.d -= 1
++                    out.append('(void)0' if _statement_context(text, m.start(), m.end()) else f)
++                else:
++                    out.append(m.group('pop'))
++            elif m.group('xch'):
++                i = int(m.group('xi'))
++                if i == 0 or self.d == 0:
++                    out.append(m.group('xch') if self.d == 0 else '(void)0')
++                else:
++                    a, ai = self._reg(0)
++                    b, bi = self._reg(i)
++                    out.append(f'do {{ double _t = {a}; {a} = {b}; {b} = _t; '
++                               f'int64_t _ti = {ai}; {ai} = {bi}; {bi} = _ti; }} while (0)')
++            elif m.group('st'):
++                out.append(self._reg(int(m.group('si')))[0])
++            elif m.group('sh'):
++                out.append(self._reg(int(m.group('hi')))[1])
++            elif m.group('top'):
++                out.append(f'(_fp_top + {self.d})' if self.d else '_fp_top')
++            pos = m.end()
++
++    def line(self, text):
++        out, pos = [], 0
++        for m in _SKIP.finditer(text):
++            out.append(self.code(text[pos:m.start()]))
++            out.append(m.group(0))
++            pos = m.end()
++        out.append(self.code(text[pos:]))
++        return ''.join(out)
++
++    def flush(self):
++        """Statements putting the locals back on the global stack (bottom first)."""
++        parts = []
++        for k in range(self.d):
++            f, fi = self._local(k)
++            parts.append(f'fp_push({f}); g_st_i64[0] = {fi};')
++        self.d = 0
++        return ' '.join(parts)
++
++
++def _code_only(text):
++    return _SKIP.sub(' ', text)
++
++
++def _check_line(text):
++    code = _code_only(text)
++    if _FOREIGN.search(code):
++        raise Unpromotable('x87 state used outside the model: ' + text.strip()[:80])
++
++
++def _is_exit(item):
++    kind = item[0]
++    if kind == 'raw':
++        return bool(_EXITS.search(_code_only(item[1])))
++    _, mnemonic, lines = item
++    return mnemonic == 'call' or any(_EXITS.search(_code_only(l)) for l in lines)
++
++
++def promote(blocks, entry, falls_through):
++    """Rewrite a function's blocks.
++
++    blocks: [(label, [item, ...]), ...] in emission order, where an item is
++        ('raw', line) or ('insn', mnemonic, [line, ...]); a label is an int.
++    entry: the label execution starts at.
++    falls_through(label) -> bool: whether the end of that block can run into
++        the next one in emission order.
++    Returns the rewritten blocks with the locals' declarations as the second
++    element, or None when the function keeps the global stack.
++    """
++    try:
++        any_x87 = False
++        for _, items in blocks:
++            for item in items:
++                for text in ([item[1]] if item[0] == 'raw' else item[2]):
++                    _check_line(text)
++                    if _TOKEN.search(_code_only(text)):
++                        any_x87 = True
++        if not any_x87:
++            return None
++
++        order = [label for label, _ in blocks]
++        index = {label: n for n, label in enumerate(order)}
++        # Joins reached with different depths start from the global stack: an
++        # edge arriving there with locals pushes them first ("spill"). Found
++        # one at a time; each find restarts the analysis.
++        zero = set()
++        for _ in range(len(order) + 1):
++            try:
++                return _analyse(blocks, entry, falls_through, order, index, zero)
++            except _Restart as r:
++                zero.add(r.label)
++        raise Unpromotable('joins did not settle')
++    except Unpromotable as e:
++        global last_reason
++        last_reason = str(e)
++        return None
++
++
++class _Restart(Exception):
++    def __init__(self, label):
++        self.label = label
++
++
++def _spill(d):
++    rw = _Rewriter()
++    rw.d = d
++    return rw.flush()
++
++
++def _analyse(blocks, entry, falls_through, order, index, zero):
++        depth_in = {entry: 0}
++        work = [entry]
++        result = {}
++        used = 0
++
++        def edge(label, d):
++            if label not in index:
++                return             # a goto to a label of another construct
++            want = 0 if label in zero else d
++            if label in depth_in:
++                if depth_in[label] != want:
++                    raise _Restart(label)
++                return
++            depth_in[label] = want
++            work.append(label)
++
++        def spill_gotos(text, d):
++            """`goto L_x;` into a zero-depth join pushes the locals first."""
++            if not d:
++                return text
++            return _GOTO_STMT.sub(
++                lambda g: (f'{{ {_spill(d)} {g.group(0)} }}'
++                           if int(g.group(1), 16) in zero and int(g.group(1), 16) in index
++                           else g.group(0)), text)
++
++        while True:
++            if not work:
++                # Blocks no edge reaches start from the global stack (depth 0),
++                # with the same flushes as the rest.
++                rest = [label for label in order if label not in depth_in]
++                if not rest:
++                    break
++                depth_in[rest[0]] = 0
++                work.append(rest[0])
++            label = work.pop()
++            items = blocks[index[label]][1]
++            rw = _Rewriter()
++            rw.d = depth_in[label]
++            out = []
++            for item in items:
++                prefix = ''
++                if _is_exit(item) and rw.d:
++                    prefix = rw.flush()
++                if item[0] == 'raw':
++                    text = item[1]
++                    if prefix:
++                        indent = text[:len(text) - len(text.lstrip())]
++                        out.append(('raw', indent + prefix))
++                    new = rw.line(text)
++                    for g in _GOTO.finditer(_code_only(new)):
++                        edge(int(g.group(1), 16), rw.d)
++                    out.append(('raw', spill_gotos(new, rw.d)))
++                else:
++                    _, mnemonic, lines = item
++                    indent = lines[0][:len(lines[0]) - len(lines[0].lstrip())] if lines else ''
++                    new_lines = ([indent + prefix] if prefix else [])
++                    before = rw.d
++                    rewritten = [rw.line(l) for l in lines]
++                    gotos = [int(g.group(1), 16) for l in rewritten for g in _GOTO.finditer(_code_only(l))]
++                    if gotos and rw.d != before:
++                        raise Unpromotable('a jump inside an instruction that moves the x87 stack')
++                    for target in gotos:
++                        edge(target, rw.d)
++                    rewritten = [spill_gotos(l, rw.d) for l in rewritten]
++                    out.append(('insn', mnemonic, new_lines + rewritten))
++            used = max(used, rw.used)
++            n = index[label]
++            if falls_through(label) and n + 1 < len(order):
++                edge(order[n + 1], rw.d)
++                if order[n + 1] in zero and rw.d:
++                    out.append(('raw', '    ' + _spill(rw.d)))
++            result[label] = out
++
++        decl = ''
++        if used:
++            names = ', '.join(f'_F{k} = 0.0' for k in range(used))
++            shadows = ', '.join(f'_FI{k} = 0' for k in range(used))
++            decl = f'double {names}; int64_t {shadows};  /* x87 registers held by this function */'
++        return [(label, result[label]) for label in order], decl
++
++
++def promote_straight(lines):
++    """A straight-line instruction sequence (difftest): one block, flushed at the end."""
++    # The end is an exit like any other: a marker item gets the final flush
++    # in front of it and is then dropped.
++    end = 'RECOMP_HOOK(0); /* x87promote end */'
++    items = [('insn', '', [l]) for l in lines] + [('raw', end)]
++    out = promote([(0, items)], 0, lambda _: False)
++    if out is None:
++        return None, ''
++    blocks, decl = out
++    body = [l for item in blocks[0][1] for l in (item[2] if item[0] == 'insn' else [item[1]])]
++    return [l for l in body if l != end], decl
+-- 
+2.53.0.windows.1
+
