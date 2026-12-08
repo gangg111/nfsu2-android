@@ -2,7 +2,7 @@
 """Differential test of REAL SPEED2.EXE functions: Unicorn vs the lifted C.
 
   difftest_real.py <analysis.exe> <catalog.json> [--n 400] [--seed 1] [--fp-only] [--sse-only]
-                   [--func 0xVA ...] [--cases 3] [--out work/difftest]
+                   [--func 0xVA ...] [--cases 3] [--out work/difftest] [--promote-x87]
 
 For each selected leaf function (no calls, no indirect jumps, no fs:, no
 3DNow!, no tail jumps out of its body):
@@ -106,6 +106,7 @@ def main():
     ap.add_argument("exe"); ap.add_argument("catalog")
     ap.add_argument("--n", type=int, default=400); ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--cases", type=int, default=3)
+    ap.add_argument("--promote-x87", action="store_true", help="lift with the x87 stack in locals (x87promote.py)")
     ap.add_argument("--fp-only", action="store_true"); ap.add_argument("--sse-only", action="store_true")
     ap.add_argument("--func", nargs="*", default=[])
     ap.add_argument("--local-regs", action="store_true", help="compile with RECOMP_LOCAL_REGS")
@@ -151,7 +152,7 @@ def main():
     from pe_analyze import analyze_pe, build_iat_map
     info = analyze_pe(args.exe)
     lifter = Lifter(iat_map=build_iat_map(info), func_names={}, lifted={f["address"] for f in funcs},
-                    precise_carry=True)
+                    precise_carry=True, promote_x87=args.promote_x87)
     md = Cs(CS_ARCH_X86, CS_MODE_32); md.detail = True
     bodies = []
     for f in funcs:

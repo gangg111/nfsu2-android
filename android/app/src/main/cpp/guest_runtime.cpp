@@ -702,7 +702,14 @@ void d3dDispatch(){
         auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
         // The renderer has returned; guest audio/streaming workers can use the
         // machine while this thread waits. Late frames incur no extra delay.
-        if(!renderThread){renderThread=true;spinWait=true;pthread_setname_np(pthread_self(),"nfs-render");}
+        // No spinning with only two fast cores: on a Galaxy A22 (Helio G80, 2+6) about 15% of the
+        // render thread's samples were the spin below (simpleperf, test 93), holding one of the two
+        // fast cores the DXVK thread and the guest worker owning the machine also need.
+        if(!renderThread){
+            renderThread=true;CorePolicy policy=CorePolicy::none;performanceCores(&policy);
+            spinWait=policy!=CorePolicy::mainThread;pthread_setname_np(pthread_self(),"nfs-render");
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Render thread waits for the machine by %s",spinWait?"spinning up to 2 ms":"sleeping");
+        }
         if(deadline>now){yieldGuestMachine(0,deadline);auto back=std::chrono::steady_clock::now();frameCost.paced=back-now;
             overshootUs=std::chrono::duration_cast<std::chrono::microseconds>(back-deadline).count();}
         else{overshootUs=0;if(machine.hasWaiters()){auto before=std::chrono::steady_clock::now();yieldGuestMachine();++renderYields;renderWait+=std::chrono::steady_clock::now()-before;frameCost.paced=std::chrono::steady_clock::now()-before;}}

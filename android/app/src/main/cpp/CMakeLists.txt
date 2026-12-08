@@ -142,7 +142,10 @@ endif()
 target_compile_features(nfsu2_android PRIVATE cxx_std_17)
 target_compile_definitions(nfsu2_android PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
 target_compile_options(nfsu2_android PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -Wno-missing-field-initializers)
-target_link_options(nfsu2_android PRIVATE "-uANativeActivity_onCreate")
+# Calls inside the library bind directly: every indirect call of the lifted code went through three
+# PLT stubs (recomp_lookup_manual/recomp_lookup/recomp_lookup_import, ~34,500 sites; @plt 2.9% of
+# the render thread in an MW race on a Galaxy A22).
+target_link_options(nfsu2_android PRIVATE "-uANativeActivity_onCreate" "-Wl,-Bsymbolic-functions")
 target_link_libraries(nfsu2_android PRIVATE native_app_glue android log vulkan dxvk_android d3dx_native aaudio dl)
 # In-game frame generation: Lossless Scaling's LSFG 3.1 (third_party/lsfg-vk, MIT) wrapped around
 # DXVK's swap chain by lsfg_bridge.cpp, with the shaders read from the player's own Lossless.dll.
@@ -158,6 +161,10 @@ add_subdirectory("${LSFG_ROOT}/thirdparty/volk" "${CMAKE_CURRENT_BINARY_DIR}/lsf
 add_subdirectory("${LSFG_ROOT}/thirdparty/dxbc" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-dxbc" EXCLUDE_FROM_ALL)
 add_subdirectory("${LSFG_ROOT}/thirdparty/pe-parse/pe-parser-library" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-pe-parse" EXCLUDE_FROM_ALL)
 add_subdirectory("${LSFG_ROOT}/framegen" "${CMAKE_CURRENT_BINARY_DIR}/lsfg-framegen" EXCLUDE_FROM_ALL)
+# The debug build type gives these no -O at all; upstream builds them optimised.
+target_compile_options(lsfg-vk-framegen PRIVATE -O2)
+target_compile_options(dxbc PRIVATE -O2)
+target_compile_options(pe-parse PRIVATE -O2)
 file(GLOB LSFG_HOST_SOURCES "${LSFG_ROOT}/src/context.cpp" "${LSFG_ROOT}/src/mini/*.cpp" "${LSFG_ROOT}/src/extract/*.cpp" "${LSFG_ROOT}/src/utils/utils.cpp")
 add_library(nfs_lsfg SHARED lsfg_bridge.cpp ${LSFG_HOST_SOURCES})
 set_target_properties(nfs_lsfg PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

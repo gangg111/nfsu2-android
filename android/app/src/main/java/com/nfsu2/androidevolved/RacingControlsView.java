@@ -196,7 +196,7 @@ final class RacingControlsView extends View {
         if(hudEditing){   // the game HUD editor: the controls faint, the game's zones to drag
             int saved=canvas.save();canvas.scale(scale,scale);
             canvas.saveLayerAlpha(null,60);for(Control c:controls)if(!c.hidden&&!gearsOff(c))drawControl(canvas,c);canvas.restore();
-            drawHudEditor(canvas);canvas.restoreToCount(saved);return;
+            drawGrid(canvas);drawHudEditor(canvas);canvas.restoreToCount(saved);return;
         }
         if(gamepadConnected&&!editing) {
             if(!padMenuShown)return;
@@ -752,6 +752,7 @@ final class RacingControlsView extends View {
             panelText(canvas,labels[i],b.centerX(),b.centerY(),16,0xFFFCFCFC,Paint.Align.CENTER);}
         line.setStrokeWidth(width);
     }
+    private float hudFreeX,hudFreeY;   // the dragged zone's move before snapping
     private boolean hudTouch(MotionEvent e) {
         int action=e.getActionMasked();float x=e.getX(),y=e.getY();
         if(action==MotionEvent.ACTION_DOWN){
@@ -761,11 +762,20 @@ final class RacingControlsView extends View {
             }
             hudZone=-1;
             for(int z=0;z<4;z++){RectF r=hudZoneRect(z);if(r!=null&&r.contains(x,y)){hudZone=z;break;}}
+            if(hudZone>=0){hudFreeX=hudOffsets[hudZone*2];hudFreeY=hudOffsets[hudZone*2+1];}
             hudLastX=x;hudLastY=y;invalidate();return true;
         }
         if(action==MotionEvent.ACTION_MOVE&&hudZone>=0){
             float u=hudUnit();
-            hudOffsets[hudZone*2]+=(x-hudLastX)/u;hudOffsets[hudZone*2+1]+=(y-hudLastY)/u;hudLastX=x;hudLastY=y;
+            hudFreeX+=(x-hudLastX)/u;hudFreeY+=(y-hudLastY)/u;hudLastX=x;hudLastY=y;
+            hudOffsets[hudZone*2]=hudFreeX;hudOffsets[hudZone*2+1]=hudFreeY;
+            // The zone's nearer edges snap to the editor grid, as the buttons' centres do.
+            RectF g=hudZoneRect(hudZone);
+            if(g!=null){
+                float w=getWidth()/scale,h=getHeight()/scale;
+                float ex=(g.centerX()<getWidth()/2f?g.left+6:g.right-6)/scale,ey=(g.centerY()<getHeight()/2f?g.top+6:g.bottom-6)/scale;
+                hudOffsets[hudZone*2]+=(snap(ex,w)-ex)*scale/u;hudOffsets[hudZone*2+1]+=(snap(ey,h)-ey)*scale/u;
+            }
             // A zone may go past the edge (its box counts clear parts of the game's textures), but a quarter
             // of it, at least 48 px, stays on the screen so it can still be grabbed.
             RectF r=hudZoneRect(hudZone);

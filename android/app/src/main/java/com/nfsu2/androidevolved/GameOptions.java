@@ -60,9 +60,30 @@ final class GameOptions {
 
     static String get(Context context, String key) {
         Option o = find(key);
-        String value = prefs(context).getString(key, o.defaultValue);
+        String value = prefs(context).getString(key, defaultValue(o));
         for (String allowed : o.values) if (allowed.equals(value)) return value;
-        return o.defaultValue;
+        return defaultValue(o);
+    }
+
+    // SoCs whose GPU cannot run the game at 75-100% resolution: PowerVR BXM/GE83xx,
+    // Mali-G52/G57 MC1-2, Adreno 610/613/619. Moto g54 reports (MT6855) showed lag and
+    // audio cuts at native resolution; a Galaxy A22 (MT6769, Mali-G52 MC2) holds 43-44 FPS in an
+    // MW race at 75% and reaches 60 only at 50%.
+    static final String[] WEAK_GPU_SOCS = {"MT6855", "MT6765", "MT6762", "MT6768", "MT6769", "MT6785",
+            "MT6789", "MT6833", "MT6835", "T606", "T612", "T616", "T618", "UMS9230", "SC9863", "SM6225", "SM4350",
+            "SM4450", "SM6115"};
+
+    static boolean weakGpu() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return false;
+        String soc = android.os.Build.SOC_MODEL == null ? "" : android.os.Build.SOC_MODEL.toUpperCase(java.util.Locale.ROOT);
+        for (String model : WEAK_GPU_SOCS) if (soc.contains(model)) return true;
+        return false;
+    }
+
+    /** The value an option has until the player picks one. The private builds start straight in the
+     *  game, without the launcher that offers lighter settings, so a weak GPU starts at 50% here. */
+    static String defaultValue(Option o) {
+        return o.key.equals(RESOLUTION) && weakGpu() ? "50" : o.defaultValue;
     }
 
     static void set(Context context, String key, String value) {

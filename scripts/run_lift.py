@@ -6,7 +6,7 @@
       function's BASIC BLOCK ranges, so lifting can re-decode without paying
       for the whole discovery again (it takes ~12 minutes on SPEED2.EXE).
 
-  run_lift.py lift  <analysis.exe> <catalog.json> <outdir> [--split N] [--names names.json] [--prefix P]
+  run_lift.py lift  <analysis.exe> <catalog.json> <outdir> [--split N] [--names names.json] [--prefix P] [--global-x87]
       Lift every catalogued function with lift32.Lifter and write:
         recomp_NNNN.c          the functions, N per file
         recomp_funcs.h         declarations
@@ -89,7 +89,7 @@ def read_va_list(path):
     return out
 
 
-def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
+def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix="", promote_x87=True):
     import pefile
     from lift32 import Lifter
     info = analyze_pe(exe)
@@ -116,8 +116,10 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
     hooks = read_va_list(os.path.join(cfg, f"hooks-{build}.txt" if build else "hooks.txt"))
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
+    # promote_x87: x87 registers in C locals where a function's stack depth is
+    # static (pcrecomp x87promote.py); --global-x87 lifts the old way.
     lifter = Lifter(iat_map=iat, func_names={}, lifted=lifted, precise_carry=True,
-                    hook_sites=set(hooks))
+                    hook_sites=set(hooks), promote_x87=promote_x87)
     os.makedirs(outdir, exist_ok=True)
     for fn in os.listdir(outdir):
         if fn.startswith(prefix + "recomp_") and fn.endswith((".c", ".h")):
@@ -219,9 +221,12 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
            "unimplemented_sites": dict(unimpl_sites),
            "overridden": stats["overridden"], "excluded": stats["excluded"],
            "icall_sites": stats["icall_sites"], "itail_sites": stats["itail_sites"],
+           "x87_functions": dict(lifter.x87_stats),
+           "x87_global_reasons": dict(sorted(lifter.x87_reasons.items(), key=lambda kv: -kv[1])),
+           "x87_global_sites": {f"{va:08X}": why for va, why in lifter.x87_global_funcs},
            "seconds": round(time.time() - t0)}
     json.dump(out, open(os.path.join(outdir, f"{prefix}lift_stats.json"), "w"), indent=1)
-    print(json.dumps({k: v for k, v in out.items() if k not in ("failures", "unimplemented_sites")}, indent=1))
+    print(json.dumps({k: v for k, v in out.items() if k not in ("failures", "unimplemented_sites", "x87_global_sites")}, indent=1))
 
 
 if __name__ == "__main__":
@@ -232,6 +237,6 @@ if __name__ == "__main__":
         split = int(a[a.index("--split") + 1]) if "--split" in a else 400
         names = a[a.index("--names") + 1] if "--names" in a else None
         prefix = a[a.index("--prefix") + 1] if "--prefix" in a else ""
-        cmd_lift(a[1], a[2], a[3], split, names, prefix)
+        cmd_lift(a[1], a[2], a[3], split, names, prefix, "--global-x87" not in a)
     else:
         sys.exit(__doc__)

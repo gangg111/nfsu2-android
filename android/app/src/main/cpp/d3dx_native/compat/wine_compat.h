@@ -266,7 +266,13 @@ static inline void *d3dx_native_calloc(size_t count, size_t size)
     if (size && count > SIZE_MAX / size)
         return NULL;
     if ((ptr = (calloc)(count, size)))
+    {
+        /* The block is larger than asked for; at -O2 FORTIFY knows the asked size from calloc's
+         * alloc_size and aborts the memset of the usable size ("prevented 48-byte write into
+         * 40-byte buffer"), so the pointer is hidden from the compiler first. */
+        __asm__("" : "+r"(ptr));
         memset(ptr, 0, malloc_usable_size(ptr));
+    }
     return ptr;
 }
 #define calloc(count, size) d3dx_native_calloc((count), (size))

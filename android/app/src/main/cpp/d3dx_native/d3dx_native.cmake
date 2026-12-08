@@ -43,6 +43,8 @@ target_include_directories(d3dx_native PRIVATE
     ${DXVK_NATIVE_INCLUDE_DIR}/directx
 )
 
-target_compile_options(d3dx_native PRIVATE -Wno-unused-function -Wno-missing-declarations)
+# -O2 as verified above: the debug build type gives no -O at all, and at -O0 the effects took 29% of the
+# render thread in a Most Wanted race (simpleperf, Galaxy Z Fold7, December 2026).
+target_compile_options(d3dx_native PRIVATE -O2 -Wno-unused-function -Wno-missing-declarations)
 
 target_link_libraries(d3dx_native PRIVATE m)
