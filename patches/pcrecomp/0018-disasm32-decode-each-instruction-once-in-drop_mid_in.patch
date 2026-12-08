@@ -1,0 +1,139 @@
+From 0e85d7a922961eea22c17817cc69cd7e06e9e095 Mon Sep 17 00:00:00 2001
+From: Artur <gangg111@tlen.pl>
+Date: Tue, 8 Dec 2026 15:52:19 +0100
+Subject: [PATCH] disasm32: decode each instruction once in
+ drop_mid_instruction_entries
+
+Every round walks every body again and the bodies overlap, so d3dx9_26's
+catalog decoded 59 million instructions through capstone. The walk now
+replays a cached (address, size, mnemonic, op_str) per address; the
+catalog is byte-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/test_disasm32.py   | 45 ++++++++++++++++++++++++++++++++++++++++
+ tools/disasm/disasm32.py | 42 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 86 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test_disasm32.py
+
+diff --git a/tests/test_disasm32.py b/tests/test_disasm32.py
+new file mode 100644
+index 0000000..5e3634f
+--- /dev/null
++++ b/tests/test_disasm32.py
+@@ -0,0 +1,45 @@
++"""drop_mid_instruction_entries with its decode cache.
++
++Input: hand-assembled bytes at 0x1000, expected results derived by hand from
++the encodings, not from running the code:
++
++  0x1000  b8 01 00 00 00   mov eax, 1      (5 bytes: 0x1000-0x1004)
++  0x1005  eb 02            jmp 0x1009
++  0x1007  cc cc            padding
++  0x1009  c3               ret
++
++0x1002 is the third byte of the mov, so it cannot be a function start and goes;
++0x1009 is a real instruction boundary (the jmp's target) and stays. The bodies
++are walked several times (twice a round), so the cached decode is exercised on
++every walk after the first.
++"""
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'disasm'))
++import disasm32  # noqa: E402
++
++BASE = 0x1000
++CODE = bytes.fromhex('b801000000' 'eb02' 'cccc' 'c3')
++
++
++def read_va(va, n):
++    off = va - BASE
++    return CODE[off:off + n] if 0 <= off < len(CODE) else None
++
++
++def test_entry_inside_an_instruction_is_dropped_boundary_kept():
++    functions = {0x1000: 10, 0x1002: 8, 0x1009: 1}
++    dropped = disasm32.drop_mid_instruction_entries(
++        read_va, functions, BASE, BASE + len(CODE), verbose=False)
++    assert dropped == 1
++    assert sorted(functions) == [0x1000, 0x1009]
++
++
++def test_kept_entry_inside_an_instruction_survives():
++    functions = {0x1000: 10, 0x1002: 8}
++    dropped = disasm32.drop_mid_instruction_entries(
++        read_va, functions, BASE, BASE + len(CODE), verbose=False,
++        keep=frozenset({0x1002}))
++    assert dropped == 0
++    assert sorted(functions) == [0x1000, 0x1002]
+diff --git a/tools/disasm/disasm32.py b/tools/disasm/disasm32.py
+index 2026e51..6d9d13d 100644
+--- a/tools/disasm/disasm32.py
++++ b/tools/disasm/disasm32.py
+@@ -1030,6 +1030,19 @@ def interior_starts(functions, protected=frozenset(), weak=frozenset()):
+     return inner
+ 
+ 
++class _Decoded(tuple):
++    """address, size, mnemonic, op_str of one decoded instruction."""
++    __slots__ = ()
++
++    def __new__(cls, address, size, mnemonic, op_str):
++        return tuple.__new__(cls, (address, size, mnemonic, op_str))
++
++    address = property(lambda self: self[0])
++    size = property(lambda self: self[1])
++    mnemonic = property(lambda self: self[2])
++    op_str = property(lambda self: self[3])
++
++
+ def drop_mid_instruction_entries(read_va, functions, code_start, code_end,
+                                  max_rounds=4, verbose=True, keep=frozenset(), callers=None,
+                                  weak=frozenset()):
+@@ -1096,6 +1109,33 @@ def drop_mid_instruction_entries(read_va, functions, code_start, code_end,
+     # call into somewhere else - which is not ours to mark.
+     REACH = 0x10000
+ 
++    # Every round walks every body again (interior_of twice a round, up to
++    # max_rounds rounds) and the bodies overlap, so the same bytes went through
++    # capstone dozens of times: 59 million decodes for d3dx9_26's 11,000
++    # functions, 94% of its catalog time. An instruction at an address is the
++    # same whatever window it was decoded from, so each is decoded once and
++    # the walk replays it. Only what body_instructions' callers read is kept.
++    decoded = {}
++
++    def decode_once(code, va):
++        """decode(md, code, va), the same instructions, each decoded only once."""
++        end, a = va + len(code), va
++        while a < end:
++            ins = decoded.get(a)
++            if ins is not None and a + ins[1] <= end:
++                yield ins
++                a += ins[1]
++                continue
++            for c in decode(md, memoryview(code)[a - va:], a):
++                ins = _Decoded(c.address, c.size, c.mnemonic, c.op_str)
++                decoded[c.address] = ins
++                yield ins
++                a = c.address + c.size
++                if a in decoded:
++                    break
++            else:
++                return          # an undecodable byte or the end of the window
++
+     def body_instructions(addr):
+         """Walk a function's real extent as a graph, not as a line.
+ 
+@@ -1150,7 +1190,7 @@ def drop_mid_instruction_entries(read_va, functions, code_start, code_end,
+                 if not code:            # read_bytes: None outside the image
+                     break
+                 advanced = False
+-                for ins in decode(md, code, va):
++                for ins in decode_once(code, va):
+                     advanced = True
+                     n += 1
+                     va = ins.address + ins.size
+-- 
+2.53.0.windows.1
+
